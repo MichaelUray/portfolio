@@ -13,6 +13,18 @@ public final class Apportionment
     {
     }
 
+    /** When the two remainders tie, the first leg gets the remaining unit. */
+    public static long portion(long total, long part, long whole)
+    {
+        return distribute(total, new long[] { part, whole - part })[0];
+    }
+
+    /** Share of an already negated lot amount, prioritizing the removed shares. */
+    public static long portionOfShortLot(long basis, long part, long whole)
+    {
+        return basis - portion(basis, whole - part, whole);
+    }
+
     /**
      * Distributes the given total proportionally to the given weights using the
      * largest remainder method, ties broken by the lowest index.

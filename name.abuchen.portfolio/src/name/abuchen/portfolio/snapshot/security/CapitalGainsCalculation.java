@@ -12,6 +12,7 @@ import java.util.stream.Collectors;
 
 import name.abuchen.portfolio.Messages;
 import name.abuchen.portfolio.PortfolioLog;
+import name.abuchen.portfolio.math.Apportionment;
 import name.abuchen.portfolio.model.Portfolio;
 import name.abuchen.portfolio.model.PortfolioTransaction;
 import name.abuchen.portfolio.model.TaxesAndFees;
@@ -77,8 +78,10 @@ import name.abuchen.portfolio.snapshot.trail.TrailRecord;
     }
 
     private List<LineItem> fifo = new ArrayList<>();
+    private boolean shortLotsOpened;
 
     private final TaxesAndFees taxesAndFees;
+    private final boolean shortCandidate;
 
     /**
      * Measures gains against the cost basis with or without the taxes and fees
@@ -87,9 +90,10 @@ import name.abuchen.portfolio.snapshot.trail.TrailRecord;
      * because it carries fees and taxes as separate terms of its breakdown and
      * would otherwise subtract them twice.
      */
-    public CapitalGainsCalculation(TaxesAndFees taxesAndFees)
+    public CapitalGainsCalculation(TaxesAndFees taxesAndFees, boolean shortCandidate)
     {
         this.taxesAndFees = taxesAndFees;
+        this.shortCandidate = shortCandidate;
     }
 
     @Override
@@ -113,6 +117,7 @@ import name.abuchen.portfolio.snapshot.trail.TrailRecord;
 
         fifo.add(new LineItem(position.getShares(), valuation.getDateTime().toLocalDate(), converted.getAmount(),
                         valueForex.getAmount(), trail, forexTrail, valuation));
+        shortLotsOpened |= shortCandidate && position.getShares() < 0;
     }
 
     @Override
@@ -154,93 +159,12 @@ import name.abuchen.portfolio.snapshot.trail.TrailRecord;
         {
             case BUY:
             case DELIVERY_INBOUND:
-                fifo.add(new LineItem(t.getShares(), t.getDateTime().toLocalDate(), termBasis.getAmount(),
-                                forexBasis.getAmount(), txTrail, forexTxTrail, transactionItem));
+                apply(1, transactionItem, t, termBasis.getAmount(), forexBasis.getAmount(), txTrail, forexTxTrail);
                 break;
 
             case SELL:
             case DELIVERY_OUTBOUND:
-
-                long value = termBasis.getAmount();
-                long valueForex = forexBasis.getAmount();
-
-                long sold = t.getShares();
-
-                for (LineItem item : fifo) // NOSONAR
-                {
-                    if (item.shares == 0)
-                        continue;
-
-                    if (!item.source.getOwner().equals(transactionItem.getOwner()))
-                        continue;
-
-                    if (sold <= 0)
-                        break;
-
-                    long soldShares = Math.min(sold, item.shares);
-                    long start = Math.round((double) soldShares / item.shares * item.value);
-                    long startForex = Math.round((double) soldShares / item.shares * item.valueForex);
-                    long end = Math.round((double) soldShares / t.getShares() * value);
-
-                    TrailRecord startTrail = item.trail.fraction(Money.of(termCurrency, start), soldShares,
-                                    item.originalShares);
-
-                    long forexGain = 0L;
-                    TrailRecord forexGainTrail = TrailRecord.empty();
-
-                    // valueForex can be zero because an outbound delivery can
-                    // be zero value
-                    if (!termCurrency.equals(securityCurrency) && valueForex != 0)
-                    {
-                        // calculate currency gains as the relieved cost basis
-                        // in the security currency, valued at the exchange rate
-                        // recorded on the sale transaction, less the relieved
-                        // cost basis in the term currency (equivalent to
-                        // holding the money as cash in the security's
-                        // currency).
-
-                        // derive the exchange rate from value / valueForex
-                        // because a) we want the actual exchange rate of the
-                        // transaction and b) the account currency might be
-                        // different than the reporting currency
-
-                        BigDecimal exchangeRate = BigDecimal.valueOf(value).divide(BigDecimal.valueOf(valueForex),
-                                        Values.MC);
-
-                        long relievedForexInTerm = BigDecimal.valueOf(startForex).multiply(exchangeRate)
-                                        .setScale(0, RoundingMode.HALF_DOWN).longValue();
-                        forexGain = relievedForexInTerm - start;
-
-                        forexGainTrail = item.forexTrail
-                                        .fraction(Money.of(securityCurrency, startForex), soldShares,
-                                                        item.originalShares)
-                                        .convert(Money.of(termCurrency, relievedForexInTerm),
-                                                        new ExchangeRate(t.getDateTime().toLocalDate(), exchangeRate))
-                                        .subtract(startTrail);
-                    }
-
-                    realizedCapitalGains.addCapitalGains(Money.of(termCurrency, end - start));
-                    realizedCapitalGains.addCapitalGainsTrail(txTrail //
-                                    .fraction(Money.of(termCurrency, end), soldShares, t.getShares())
-                                    .subtract(startTrail));
-                    realizedCapitalGains.addForexCaptialGains(Money.of(termCurrency, forexGain));
-                    realizedCapitalGains.addForexCapitalGainsTrail(forexGainTrail);
-
-                    item.shares -= soldShares;
-                    item.value -= start;
-                    item.valueForex -= startForex;
-
-                    sold -= soldShares;
-                }
-
-                if (sold > 0)
-                {
-                    // Report that more was sold than bought to log
-                    PortfolioLog.warning(MessageFormat.format(Messages.MsgNegativeHoldingsDuringFIFOCostCalculation,
-                                    Values.Share.format(sold), t.getSecurity().getName(),
-                                    Values.DateTime.format(t.getDateTime())));
-                }
-
+                apply(-1, transactionItem, t, termBasis.getAmount(), forexBasis.getAmount(), txTrail, forexTxTrail);
                 break;
 
             case TRANSFER_IN:
@@ -257,7 +181,7 @@ import name.abuchen.portfolio.snapshot.trail.TrailRecord;
                     if (!entry.source.getOwner().equals(source))
                         continue;
 
-                    if (entry.shares == 0)
+                    if (entry.shares == 0 || (shortCandidate && entry.shares < 0))
                         continue;
 
                     long n = Math.min(moved, entry.shares);
@@ -297,6 +221,12 @@ import name.abuchen.portfolio.snapshot.trail.TrailRecord;
                     moved -= n;
                 }
 
+                if (shortLotsOpened && moved < t.getShares())
+                    offsetTransferredLots(transactionItem);
+
+                if (shortCandidate && moved > 0)
+                    moved = moveShortLots(t, transactionItem, moved);
+
                 if (moved > 0)
                 {
                     // FIXME Oops. More moved than available.
@@ -313,6 +243,243 @@ import name.abuchen.portfolio.snapshot.trail.TrailRecord;
             default:
                 throw new UnsupportedOperationException();
         }
+    }
+
+    /** Opposite lots close within one portfolio; zero crossings split amounts by share count. */
+    private void apply(int direction, CalculationLineItem.TransactionItem transactionItem, PortfolioTransaction t,
+                    long value, long valueForex, TrailRecord txTrail, TrailRecord forexTxTrail)
+    {
+        String termCurrency = getTermCurrency();
+        String securityCurrency = t.getSecurity().getCurrencyCode();
+
+        long remaining = t.getShares();
+        long used = 0;
+        long usedForex = 0;
+
+        List<LineItem> candidates = direction > 0 && !shortLotsOpened ? List.of() : fifo;
+        for (LineItem item : candidates) // NOSONAR
+        {
+            if (item.shares == 0 || (shortCandidate && Long.signum(item.shares) == direction))
+                continue;
+
+            if (!item.source.getOwner().equals(transactionItem.getOwner()))
+                continue;
+
+            if (remaining <= 0)
+                break;
+
+            long lotShares = shortCandidate ? trailShares(item.shares) : item.shares;
+            long closedShares = Math.min(remaining, lotShares);
+            long start = shortCandidate && item.shares < 0
+                            ? Apportionment.portionOfShortLot(item.value, closedShares, lotShares)
+                            : Math.round((double) closedShares / lotShares * item.value);
+            long startForex = shortCandidate && item.shares < 0
+                            ? Apportionment.portionOfShortLot(item.valueForex, closedShares, lotShares)
+                            : Math.round((double) closedShares / lotShares * item.valueForex);
+            long matchedShares = t.getShares() - remaining + closedShares;
+            long end = shortCandidate ? Apportionment.portion(value, matchedShares, t.getShares()) - used
+                            : Math.round((double) closedShares / t.getShares() * value);
+            long endForex = shortCandidate
+                            ? Apportionment.portion(valueForex, matchedShares, t.getShares()) - usedForex
+                            : Math.round((double) closedShares / t.getShares() * valueForex);
+
+            TrailRecord startTrail = item.trail.fraction(Money.of(termCurrency, start), closedShares,
+                            trailShares(item.originalShares));
+
+            long forexGain = 0L;
+            TrailRecord forexGainTrail = TrailRecord.empty();
+
+            // A worthless delivery has no exchange rate.
+            if (!termCurrency.equals(securityCurrency) && valueForex != 0)
+            {
+                // The amount ratio gives the booked rate in the reporting currency.
+
+                BigDecimal exchangeRate = BigDecimal.valueOf(value).divide(BigDecimal.valueOf(valueForex), Values.MC);
+
+                long relievedForexInTerm = BigDecimal.valueOf(startForex).multiply(exchangeRate)
+                                .setScale(0, RoundingMode.HALF_DOWN).longValue();
+                forexGain = relievedForexInTerm - start;
+
+                forexGainTrail = item.forexTrail
+                                .fraction(Money.of(securityCurrency, startForex), closedShares,
+                                                trailShares(item.originalShares))
+                                .convert(Money.of(termCurrency, relievedForexInTerm),
+                                                new ExchangeRate(t.getDateTime().toLocalDate(), exchangeRate))
+                                .subtract(startTrail);
+            }
+
+            // Covering a short makes both the purchase amount and released cost basis negative.
+            TrailRecord endTrail = txTrail.fraction(Money.of(termCurrency, end), closedShares, t.getShares());
+            if (direction > 0)
+                endTrail = endTrail.negate();
+
+            realizedCapitalGains.addCapitalGains(Money.of(termCurrency, -direction * end - start));
+            realizedCapitalGains.addCapitalGainsTrail(endTrail.subtract(startTrail));
+            realizedCapitalGains.addForexCaptialGains(Money.of(termCurrency, forexGain));
+            realizedCapitalGains.addForexCapitalGainsTrail(forexGainTrail);
+
+            item.shares += direction * closedShares;
+            item.value -= start;
+            item.valueForex -= startForex;
+
+            remaining -= closedShares;
+            used += end;
+            usedForex += endForex;
+        }
+
+        if (!shortCandidate && direction < 0)
+        {
+            if (remaining > 0)
+                PortfolioLog.warning(MessageFormat.format(Messages.MsgNegativeHoldingsDuringFIFOCostCalculation,
+                                Values.Share.format(remaining), t.getSecurity().getName(),
+                                Values.DateTime.format(t.getDateTime())));
+            return;
+        }
+
+        if (remaining > 0 || (direction > 0 && t.getShares() == 0))
+        {
+            // Assign the unsplit remainder to the opening leg.
+
+            long lotValue = value - used;
+            long lotValueForex = valueForex - usedForex;
+
+            TrailRecord trail = txTrail.fraction(Money.of(termCurrency, lotValue), remaining, t.getShares());
+            TrailRecord forexTrail = forexTxTrail.fraction(Money.of(securityCurrency, lotValueForex), remaining,
+                            t.getShares());
+
+            if (direction < 0)
+            {
+                trail = trail.negate();
+                forexTrail = forexTrail.negate();
+                shortLotsOpened = true;
+            }
+
+            fifo.add(new LineItem(direction * remaining, t.getDateTime().toLocalDate(), direction * lotValue,
+                            direction * lotValueForex, trail, forexTrail, transactionItem));
+        }
+    }
+
+    private long trailShares(long shares)
+    {
+        return shortCandidate ? Math.abs(shares) : shares;
+    }
+
+    private void offsetTransferredLots(CalculationLineItem.TransactionItem transfer)
+    {
+        var owner = transfer.getOwner();
+        var shorts = fifo.stream().filter(lot -> lot.shares < 0 && lot.source.getOwner().equals(owner)).toList();
+        if (shorts.isEmpty())
+            return;
+
+        var longs = fifo.stream().filter(lot -> lot.shares > 0 && lot.source.getOwner().equals(owner)).toList();
+        int shortIndex = 0;
+        int longIndex = 0;
+        while (shortIndex < shorts.size() && longIndex < longs.size())
+        {
+            var shortLot = shorts.get(shortIndex);
+            var longLot = longs.get(longIndex);
+            long shares = Math.min(-shortLot.shares, longLot.shares);
+
+            realizeTransferredLots(transfer, shortLot, longLot, shares);
+
+            if (shortLot.shares == 0)
+                shortIndex++;
+            if (longLot.shares == 0)
+                longIndex++;
+        }
+    }
+
+    private void realizeTransferredLots(CalculationLineItem.TransactionItem transfer, LineItem shortLot,
+                    LineItem longLot, long shares)
+    {
+        String term = getTermCurrency();
+        String currency = getSecurity().getCurrencyCode();
+        long proceeds = Apportionment.portionOfShortLot(shortLot.value, shares, -shortLot.shares);
+        long cost = Math.round(shares / (double) longLot.shares * longLot.value);
+        long shortForex = Apportionment.portionOfShortLot(shortLot.valueForex, shares, -shortLot.shares);
+        long longForex = Math.round(shares / (double) longLot.shares * longLot.valueForex);
+
+        var shortTrail = shortLot.trail.fraction(Money.of(term, proceeds), shares, -shortLot.originalShares);
+        var longTrail = longLot.trail.fraction(Money.of(term, cost), shares, longLot.originalShares);
+        realizedCapitalGains.addCapitalGains(Money.of(term, -proceeds - cost));
+        realizedCapitalGains.addCapitalGainsTrail(longTrail.negate().subtract(shortTrail));
+
+        // Cover transferred lots at their historical purchase price.
+        if (!term.equals(currency) && longLot.valueForex != 0)
+        {
+            var rate = BigDecimal.valueOf(longLot.value).divide(BigDecimal.valueOf(longLot.valueForex), Values.MC);
+            long converted = BigDecimal.valueOf(shortForex).multiply(rate).setScale(0, RoundingMode.HALF_DOWN)
+                            .longValue();
+            var forexTrail = shortLot.forexTrail
+                            .fraction(Money.of(currency, shortForex), shares, -shortLot.originalShares)
+                            .convert(Money.of(term, converted),
+                                            new ExchangeRate(transfer.getDateTime().toLocalDate(), rate));
+            realizedCapitalGains.addForexCaptialGains(Money.of(term, converted - proceeds));
+            realizedCapitalGains.addForexCapitalGainsTrail(forexTrail.subtract(shortTrail));
+        }
+
+        shortLot.shares += shares;
+        shortLot.value -= proceeds;
+        shortLot.valueForex -= shortForex;
+        longLot.shares -= shares;
+        longLot.value -= cost;
+        longLot.valueForex -= longForex;
+    }
+
+    /**
+     * Transfers open short-lot portions from the destination back to the source.
+     *
+     * @return shares without a matching lot
+     */
+    private long moveShortLots(PortfolioTransaction t, CalculationLineItem.TransactionItem transactionItem, long moved)
+    {
+        String termCurrency = getTermCurrency();
+        String securityCurrency = t.getSecurity().getCurrencyCode();
+        LocalDate date = t.getDateTime().toLocalDate();
+
+        var target = transactionItem.getOwner();
+        var source = (Portfolio) t.getCrossEntry().getCrossOwner(t);
+        var sourceItem = CalculationLineItem.of(source,
+                        (PortfolioTransaction) t.getCrossEntry().getCrossTransaction(t));
+
+        // iterate on copy b/c underlying list can be changed
+        for (LineItem entry : new ArrayList<>(fifo))
+        {
+            if (moved <= 0)
+                break;
+
+            if (entry.shares >= 0 || !entry.source.getOwner().equals(target))
+                continue;
+
+            long lotShares = Math.abs(entry.shares);
+            long n = Math.min(moved, lotShares);
+
+            long transferredValue = Apportionment.portionOfShortLot(entry.value, n, lotShares);
+            long transferredValueForex = Apportionment.portionOfShortLot(entry.valueForex, n, lotShares);
+
+            LineItem transfer = new LineItem(-n, date, transferredValue, transferredValueForex,
+                            entry.trail.fraction(Money.of(termCurrency, transferredValue), n,
+                                            Math.abs(entry.originalShares)).transfer(date, target, source),
+                            entry.forexTrail.fraction(Money.of(securityCurrency, transferredValueForex), n,
+                                            Math.abs(entry.originalShares)).transfer(date, target, source),
+                            sourceItem);
+
+            if (n < lotShares)
+            {
+                entry.value -= transferredValue;
+                entry.valueForex -= transferredValueForex;
+                entry.shares += n;
+            }
+
+            fifo.add(fifo.indexOf(entry) + 1, transfer);
+
+            if (n == lotShares)
+                fifo.remove(entry);
+
+            moved -= n;
+        }
+
+        return moved;
     }
 
     @Override
@@ -359,14 +526,15 @@ import name.abuchen.portfolio.snapshot.trail.TrailRecord;
         long startForex = fifo.stream().mapToLong(item -> item.valueForex).sum();
 
         TrailRecord startTrail = TrailRecord.of(fifo.stream() //
-                        .filter(item -> item.shares != 0).map(item -> item.trail
-                                        .fraction(Money.of(termCurrency, item.value), item.shares, item.originalShares))
+                        .filter(item -> item.shares != 0)
+                        .map(item -> item.trail.fraction(Money.of(termCurrency, item.value), trailShares(item.shares),
+                                        trailShares(item.originalShares)))
                         .collect(Collectors.toList()));
 
         TrailRecord startForexTrail = TrailRecord.of(fifo.stream() //
                         .filter(item -> item.shares != 0)
-                        .map(item -> item.forexTrail.fraction(Money.of(securityCurrency, item.valueForex), item.shares,
-                                        item.originalShares))
+                        .map(item -> item.forexTrail.fraction(Money.of(securityCurrency, item.valueForex),
+                                        trailShares(item.shares), trailShares(item.originalShares)))
                         .collect(Collectors.toList()));
 
         // end value (based on the security positions)

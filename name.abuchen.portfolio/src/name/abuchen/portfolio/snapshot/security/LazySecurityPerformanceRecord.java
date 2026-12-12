@@ -1,8 +1,13 @@
 package name.abuchen.portfolio.snapshot.security;
 
 import java.lang.ref.WeakReference;
+import java.math.BigInteger;
 import java.time.LocalDate;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Optional;
 import java.util.function.Supplier;
 
@@ -16,9 +21,11 @@ import name.abuchen.portfolio.model.Client;
 import name.abuchen.portfolio.model.CostMethod;
 import name.abuchen.portfolio.model.InvestmentVehicle;
 import name.abuchen.portfolio.model.Named;
+import name.abuchen.portfolio.model.PortfolioTransaction;
 import name.abuchen.portfolio.model.Security;
 import name.abuchen.portfolio.model.SecurityPrice;
 import name.abuchen.portfolio.model.TaxesAndFees;
+import name.abuchen.portfolio.model.TransactionOwner;
 import name.abuchen.portfolio.money.CurrencyConverter;
 import name.abuchen.portfolio.money.Money;
 import name.abuchen.portfolio.money.MoneyCollectors;
@@ -61,6 +68,8 @@ public final class LazySecurityPerformanceRecord extends BaseSecurityPerformance
             return answer;
         }
     }
+
+    private final boolean shortCandidate;
 
     /**
      * internal rate of return of security {@link #calculateIRR()}
@@ -118,7 +127,7 @@ public final class LazySecurityPerformanceRecord extends BaseSecurityPerformance
     /**
      * deltaPercent = delta / purchase costs + buy
      */
-    private final LazyValue<Double> deltaPercent = new LazyValue<>(() -> deltaCalculation.get().getDeltaPercent());
+    private final LazyValue<Double> deltaPercent = new LazyValue<>(this::calculateDeltaPercent);
 
     /**
      * market value of holdings at end of period
@@ -157,7 +166,7 @@ public final class LazySecurityPerformanceRecord extends BaseSecurityPerformance
     });
 
     private final LazyValue<CostCalculationResult> costCalculation = new LazyValue<>(
-                    () -> Calculation.perform(CostCalculation.class, converter, security, lineItems).getResult());
+                    this::calculateCost);
 
     private final LazyValue<Long> sharesHeld = new LazyValue<>(
                     () -> Calculation.perform(SharesHeldCalculation.class, converter, security, lineItems)
@@ -186,12 +195,10 @@ public final class LazySecurityPerformanceRecord extends BaseSecurityPerformance
     });
 
     private final LazyValue<CapitalGainsCalculation> capitalGains = new LazyValue<>(
-                    () -> Calculation.perform(new CapitalGainsCalculation(TaxesAndFees.NOT_INCLUDED), converter,
-                                    security, lineItems));
+                    () -> calculateFifoGains(TaxesAndFees.NOT_INCLUDED));
 
     private final LazyValue<CapitalGainsCalculationMovingAverage> capitalGainsMovingAvg = new LazyValue<>(
-                    () -> Calculation.perform(new CapitalGainsCalculationMovingAverage(TaxesAndFees.NOT_INCLUDED),
-                                    converter, security, lineItems));
+                    () -> calculateMovingAverageGains(TaxesAndFees.NOT_INCLUDED));
 
     /**
      * The same two engines, but measuring against the cost basis that includes
@@ -200,17 +207,38 @@ public final class LazySecurityPerformanceRecord extends BaseSecurityPerformance
      * basis drives its own pass.
      */
     private final LazyValue<CapitalGainsCalculation> capitalGainsWithCharges = new LazyValue<>(
-                    () -> Calculation.perform(new CapitalGainsCalculation(TaxesAndFees.INCLUDED), converter, security,
-                                    lineItems));
+                    () -> calculateFifoGains(TaxesAndFees.INCLUDED));
 
     private final LazyValue<CapitalGainsCalculationMovingAverage> capitalGainsMovingAvgWithCharges = new LazyValue<>(
-                    () -> Calculation.perform(new CapitalGainsCalculationMovingAverage(TaxesAndFees.INCLUDED),
-                                    converter, security, lineItems));
+                    () -> calculateMovingAverageGains(TaxesAndFees.INCLUDED));
 
     /* package */ LazySecurityPerformanceRecord(Client client, Security security, CurrencyConverter converter,
-                    Interval interval)
+                    Interval interval, boolean shortCandidate)
     {
         super(client, security, converter, interval);
+        this.shortCandidate = shortCandidate;
+    }
+
+    private CostCalculationResult calculateCost()
+    {
+        return Calculation.perform(new CostCalculation(shortCandidate), converter, security, lineItems).getResult();
+    }
+
+    private CapitalGainsCalculation calculateFifoGains(TaxesAndFees taxesAndFees)
+    {
+        return Calculation.perform(new CapitalGainsCalculation(taxesAndFees, shortCandidate), converter, security,
+                        lineItems);
+    }
+
+    private CapitalGainsCalculationMovingAverage calculateMovingAverageGains(TaxesAndFees taxesAndFees)
+    {
+        return Calculation.perform(new CapitalGainsCalculationMovingAverage(taxesAndFees, shortCandidate), converter,
+                        security, lineItems);
+    }
+
+    private Double calculateDeltaPercent()
+    {
+        return shortCandidate ? null : deltaCalculation.get().getDeltaPercent();
     }
 
     public Double getIrr()
@@ -286,6 +314,141 @@ public final class LazySecurityPerformanceRecord extends BaseSecurityPerformance
         return getCostMoney(costMethod, taxesAndFees);
     }
 
+    private record OpenFifoValuation(CostCalculationResult costs, CapitalGainsRecord gains)
+    {
+    }
+
+    private final LazyValue<Optional<OpenFifoValuation>> openFifoValuation = new LazyValue<>(() -> {
+        var relevantItems = lineItemsForOpenPositions();
+        var costs = Calculation.perform(new CostCalculation(true), converter, security, relevantItems).getResult();
+        if (costs.hasMissingTransferBasis())
+            return Optional.empty();
+
+        var gains = Calculation.perform(new CapitalGainsCalculation(TaxesAndFees.NOT_INCLUDED, true), converter, security,
+                        relevantItems).getUnrealizedCapitalGains();
+        return Optional.of(new OpenFifoValuation(costs, gains));
+    });
+
+    /**
+     * FIFO purchase value of the open positions, if their basis is known.
+     */
+    public Optional<Money> getOpenFifoCost(TaxesAndFees taxesAndFees)
+    {
+        return getOpenFifoCosts().map(costs -> taxesAndFees.isIncluded() ? costs.fifoCost() : costs.netFifoCost());
+    }
+
+    private Optional<CostCalculationResult> getOpenFifoCosts()
+    {
+        var costs = costCalculation.get();
+        return shortCandidate && costs.hasMissingTransferBasis() ? openFifoValuation.get().map(OpenFifoValuation::costs)
+                        : Optional.of(costs);
+    }
+
+    public Optional<CapitalGainsRecord> getOpenFifoCapitalGains()
+    {
+        return shortCandidate && costCalculation.get().hasMissingTransferBasis() ? openFifoValuation.get().map(OpenFifoValuation::gains)
+                        : Optional.of(getUnrealizedCapitalGains(CostMethod.FIFO));
+    }
+
+    private List<CalculationLineItem> lineItemsForOpenPositions()
+    {
+        var depots = new HashSet<TransactionOwner<?>>();
+        var transfers = new HashMap<TransactionOwner<?>, List<TransactionOwner<?>>>();
+        for (var item : lineItems)
+        {
+            if (item instanceof CalculationLineItem.ValuationAtEnd)
+                depots.add(item.getOwner());
+            else if (item.getTransaction().orElse(null) instanceof PortfolioTransaction t
+                            && t.getType() == PortfolioTransaction.Type.TRANSFER_IN)
+            {
+                var source = t.getCrossEntry().getCrossOwner(t);
+                var target = item.getOwner();
+                transfers.computeIfAbsent(source, owner -> new ArrayList<>()).add(target);
+                transfers.computeIfAbsent(target, owner -> new ArrayList<>()).add(source);
+            }
+        }
+
+        var groups = new HashMap<TransactionOwner<?>, TransactionOwner<?>>();
+        for (var depot : depots)
+        {
+            if (groups.putIfAbsent(depot, depot) != null)
+                continue;
+
+            var queue = new ArrayDeque<TransactionOwner<?>>();
+            queue.add(depot);
+            while (!queue.isEmpty())
+            {
+                for (var linked : transfers.getOrDefault(queue.remove(), List.of()))
+                {
+                    if (groups.putIfAbsent(linked, depot) == null)
+                        queue.add(linked);
+                }
+            }
+        }
+
+        // An open lot in one group cannot keep a closed chain open in another.
+        var byGroup = new HashMap<TransactionOwner<?>, List<CalculationLineItem>>();
+        for (var item : lineItems)
+        {
+            var group = groups.get(item.getOwner());
+            if (group != null)
+                byGroup.computeIfAbsent(group, owner -> new ArrayList<>()).add(item);
+        }
+
+        var relevant = new HashSet<CalculationLineItem>();
+        byGroup.values().forEach(items -> relevant.addAll(afterLastFlatDay(items)));
+        return lineItems.stream().filter(relevant::contains).toList();
+    }
+
+    private static List<CalculationLineItem> afterLastFlatDay(List<CalculationLineItem> items)
+    {
+        var balances = new HashMap<TransactionOwner<?>, BigInteger>();
+        LocalDate day = null;
+        int start = 0;
+        for (int i = 0; i < items.size(); i++)
+        {
+            var item = items.get(i);
+            var itemDay = item.getDateTime().toLocalDate();
+            if (!itemDay.equals(day) && balances.isEmpty())
+                start = i;
+            day = itemDay;
+
+            BigInteger shares;
+            if (item instanceof CalculationLineItem.ValuationAtStart)
+            {
+                shares = BigInteger.valueOf(item.getSecurityPosition().orElseThrow().getShares());
+            }
+            else if (item.getTransaction().orElse(null) instanceof PortfolioTransaction t)
+            {
+                shares = BigInteger.valueOf(t.getShares());
+                if (!t.getType().isPurchase())
+                    shares = shares.negate();
+            }
+            else
+            {
+                continue;
+            }
+
+            if (shares.signum() != 0)
+                balances.merge(item.getOwner(), shares, (held, change) -> {
+                    var total = held.add(change);
+                    return total.signum() == 0 ? null : total;
+                });
+        }
+        // A transfer can temporarily unbalance the book within a day.
+        return items.subList(start, items.size());
+    }
+
+    public Optional<Money> getOpenFifoGainsOnHoldings()
+    {
+        return getOpenFifoCost(TaxesAndFees.INCLUDED).map(cost -> getMarketValue().subtract(cost));
+    }
+
+    public Optional<Double> getOpenFifoGainsOnHoldingsPercent()
+    {
+        return getOpenFifoCost(TaxesAndFees.INCLUDED).map(cost -> capitalGainsOnHoldingsPercent(getMarketValue(), cost));
+    }
+
     public Money getCapitalGainsOnHoldings(CostMethod costMethod)
     {
         return marketValue.get().subtract(getCostMoney(costMethod, TaxesAndFees.INCLUDED));
@@ -293,11 +456,15 @@ public final class LazySecurityPerformanceRecord extends BaseSecurityPerformance
 
     public Double getCapitalGainsOnHoldingsPercent(CostMethod costMethod)
     {
-        var mv = marketValue.get();
-        var cost = getCostMoney(costMethod, TaxesAndFees.INCLUDED);
+        return capitalGainsOnHoldingsPercent(marketValue.get(), getCostMoney(costMethod, TaxesAndFees.INCLUDED));
+    }
 
+    private double capitalGainsOnHoldingsPercent(Money mv, Money cost)
+    {
         if (mv.getAmount() == 0L && cost.getAmount() == 0L)
             return 0d;
+        else if (shortCandidate && cost.getAmount() < 0L)
+            return (mv.getAmount() - (double) cost.getAmount()) / -((double) cost.getAmount());
         else
             return ((double) mv.getAmount() / (double) cost.getAmount()) - 1;
     }
@@ -321,6 +488,9 @@ public final class LazySecurityPerformanceRecord extends BaseSecurityPerformance
     {
         var sharesHeldForCostCalculation = costCalculation.get().sharesHeld();
         Money cost = getCostMoney(costMethod, taxesAndFees);
+
+        if (shortCandidate && sharesHeldForCostCalculation == 0)
+            return Quote.of(cost.getCurrencyCode(), 0);
 
         return Quote.of(cost.getCurrencyCode(), Math.round(cost.getAmount() / (double) sharesHeldForCostCalculation
                         * Values.Share.factor() * Values.Quote.factorToMoney()));
@@ -440,17 +610,18 @@ public final class LazySecurityPerformanceRecord extends BaseSecurityPerformance
         switch (key)
         {
             case Trails.FIFO_COST:
-                return Trail.of(getSecurityName(), costCalculation.get().fifoCostTrail());
+                return getOpenFifoCosts().flatMap(costs -> Trail.of(getSecurityName(), costs.fifoCostTrail()));
             case Trails.REALIZED_CAPITAL_GAINS:
                 return Trail.of(getSecurityName(), getRealizedCapitalGains(CostMethod.FIFO).getCapitalGainsTrail());
             case Trails.REALIZED_CAPITAL_GAINS_FOREX:
                 return Trail.of(getSecurityName(),
                                 getRealizedCapitalGains(CostMethod.FIFO).getForexCapitalGainsTrail());
             case Trails.UNREALIZED_CAPITAL_GAINS:
-                return Trail.of(getSecurityName(), getUnrealizedCapitalGains(CostMethod.FIFO).getCapitalGainsTrail());
+                return getOpenFifoCapitalGains()
+                                .flatMap(gains -> Trail.of(getSecurityName(), gains.getCapitalGainsTrail()));
             case Trails.UNREALIZED_CAPITAL_GAINS_FOREX:
-                return Trail.of(getSecurityName(),
-                                getUnrealizedCapitalGains(CostMethod.FIFO).getForexCapitalGainsTrail());
+                return getOpenFifoCapitalGains()
+                                .flatMap(gains -> Trail.of(getSecurityName(), gains.getForexCapitalGainsTrail()));
             default:
                 return Optional.empty();
         }

@@ -8,6 +8,7 @@ import java.util.List;
 
 import name.abuchen.portfolio.Messages;
 import name.abuchen.portfolio.PortfolioLog;
+import name.abuchen.portfolio.math.Apportionment;
 import name.abuchen.portfolio.model.PortfolioTransaction;
 import name.abuchen.portfolio.model.TaxesAndFees;
 import name.abuchen.portfolio.money.CurrencyConverter;
@@ -23,6 +24,7 @@ import name.abuchen.portfolio.snapshot.SecurityPosition;
     private long movingAverageCostForex = 0;
 
     private final TaxesAndFees taxesAndFees;
+    private final boolean shortCandidate;
 
     /**
      * Measures gains against the cost basis with or without the taxes and fees
@@ -31,9 +33,10 @@ import name.abuchen.portfolio.snapshot.SecurityPosition;
      * because it carries fees and taxes as separate terms of its breakdown and
      * would otherwise subtract them twice.
      */
-    public CapitalGainsCalculationMovingAverage(TaxesAndFees taxesAndFees)
+    public CapitalGainsCalculationMovingAverage(TaxesAndFees taxesAndFees, boolean shortCandidate)
     {
         this.taxesAndFees = taxesAndFees;
+        this.shortCandidate = shortCandidate;
     }
 
     @Override
@@ -68,77 +71,111 @@ import name.abuchen.portfolio.snapshot.SecurityPosition;
         switch (t.getType())
         {
             case BUY, DELIVERY_INBOUND:
-                movingAverageCost += termBasis;
-                movingAverageCostForex += forexBasis;
-                heldShares += t.getShares();
+                apply(1, t.getShares(), termBasis, forexBasis);
                 break;
 
             case SELL, DELIVERY_OUTBOUND:
-                long sold = t.getShares();
-                long remaining = heldShares - sold;
-                if (remaining < 0)
-                {
-                    movingAverageCost = 0;
-                    movingAverageCostForex = 0;
-                    heldShares = 0;
-                    // FIXME Oops. More sold than bought.
-                    PortfolioLog.warning(MessageFormat.format(Messages.MsgNegativeHoldingsDuringFIFOCostCalculation,
-                                    Values.Share.format(sold), t.getSecurity().getName(),
-                                    Values.DateTime.format(t.getDateTime())));
-                }
+                if (shortCandidate)
+                    apply(-1, t.getShares(), termBasis, forexBasis);
                 else
-                {
-                    var averageCosts = Math.round(movingAverageCost / (double) heldShares * sold);
-                    var averageCostsForex = Math.round(movingAverageCostForex / (double) heldShares * sold);
-
-                    long gain = termBasis - averageCosts;
-                    long gainForex = 0L;
-
-                    // forexBasis can be zero because an outbound delivery can
-                    // be zero value
-                    if (!termCurrency.equals(securityCurrency) && forexBasis != 0)
-                    {
-                        // Calculate currency gains as the difference between
-                        // the average costs in the security currency with the
-                        // current exchange rate and the average costs in the
-                        // term currency.
-
-                        // Essentially the delta if the user held the amount in
-                        // a foreign account converted with the average exchange
-                        // rate
-
-                        // [average costs in USD] * [sale transaction exchange
-                        // rate] - [average costs in EUR]
-
-                        // calculate the exchange rate out of termBasis /
-                        // forexBasis because
-                        // a) we want to take the actual exchange rate of the
-                        // transaction and
-                        // b) the account currency might be different that the
-                        // reporting currency
-
-                        var exchangeRate = BigDecimal.valueOf(termBasis / (double) forexBasis)
-                                        .setScale(Values.MC.getPrecision(), Values.MC.getRoundingMode());
-
-                        gainForex = BigDecimal.valueOf(averageCostsForex) //
-                                        .multiply(exchangeRate) //
-                                        .subtract(BigDecimal.valueOf(averageCosts)) //
-                                        .setScale(0, RoundingMode.HALF_DOWN).longValue();
-                    }
-                    realizedCapitalGains.addCapitalGains(Money.of(termCurrency, gain));
-                    realizedCapitalGains.addForexCaptialGains(Money.of(termCurrency, gainForex));
-
-                    movingAverageCost -= averageCosts;
-                    movingAverageCostForex -= averageCostsForex;
-                    heldShares = remaining;
-                }
+                    sell(t, termBasis, forexBasis);
                 break;
+
             case TRANSFER_IN, TRANSFER_OUT:
                 // ignore --> not relevant for moving average
                 break;
             default:
                 throw new UnsupportedOperationException();
         }
+    }
+
+    /** Opposite positions close at moving average; excess shares open a new position. */
+    private void apply(int direction, long shares, long termBasis, long forexBasis)
+    {
+        if (direction < 0 && shares == 0 && heldShares == 0)
+        {
+            // With no shares, the proceeds remain fully realized.
+            realizedCapitalGains.addCapitalGains(Money.of(getTermCurrency(), termBasis));
+            return;
+        }
+
+        if (!shortCandidate || heldShares == 0 || Long.signum(heldShares) == direction)
+        {
+            movingAverageCost += direction * termBasis;
+            movingAverageCostForex += direction * forexBasis;
+            heldShares += direction * shares;
+            return;
+        }
+
+        long held = Math.abs(heldShares);
+        long closed = Math.min(shares, held);
+        long rest = shares - closed;
+
+        long closingBasis = rest == 0 ? termBasis : Apportionment.portion(termBasis, closed, shares);
+        long closingBasisForex = rest == 0 ? forexBasis : Apportionment.portion(forexBasis, closed, shares);
+
+        // Crossing zero releases the entire previous cost basis.
+        var averageCosts = rest > 0 ? movingAverageCost : Math.round(movingAverageCost / (double) held * closed);
+        var averageCostsForex = rest > 0 ? movingAverageCostForex
+                        : Math.round(movingAverageCostForex / (double) held * closed);
+
+        realize(-direction * closingBasis, averageCosts, averageCostsForex, termBasis, forexBasis);
+        heldShares += direction * closed;
+
+        if (rest > 0)
+        {
+            movingAverageCost = direction * (termBasis - closingBasis);
+            movingAverageCostForex = direction * (forexBasis - closingBasisForex);
+            heldShares = direction * rest;
+        }
+    }
+
+    private void sell(PortfolioTransaction t, long termBasis, long forexBasis)
+    {
+        long sold = t.getShares();
+        long remaining = heldShares - sold;
+        if (remaining < 0)
+        {
+            movingAverageCost = 0;
+            movingAverageCostForex = 0;
+            heldShares = 0;
+            PortfolioLog.warning(MessageFormat.format(Messages.MsgNegativeHoldingsDuringFIFOCostCalculation,
+                            Values.Share.format(sold), t.getSecurity().getName(),
+                            Values.DateTime.format(t.getDateTime())));
+            return;
+        }
+
+        var averageCosts = Math.round(movingAverageCost / (double) heldShares * sold);
+        var averageCostsForex = Math.round(movingAverageCostForex / (double) heldShares * sold);
+        realize(termBasis, averageCosts, averageCostsForex, termBasis, forexBasis);
+        heldShares = remaining;
+    }
+
+    private void realize(long proceeds, long averageCosts, long averageCostsForex, long termBasis, long forexBasis)
+    {
+        String termCurrency = getTermCurrency();
+        String securityCurrency = getSecurity().getCurrencyCode();
+        long gain = proceeds - averageCosts;
+        long gainForex = 0L;
+
+        // A worthless delivery has no exchange rate.
+        if (!termCurrency.equals(securityCurrency) && forexBasis != 0)
+        {
+            // The amount ratio gives the booked rate in the reporting currency.
+            var exchangeRate = BigDecimal.valueOf(termBasis / (double) forexBasis).setScale(Values.MC.getPrecision(),
+                            Values.MC.getRoundingMode());
+
+            gainForex = BigDecimal.valueOf(averageCostsForex) //
+                            .multiply(exchangeRate) //
+                            .subtract(BigDecimal.valueOf(averageCosts)) //
+                            .setScale(0, RoundingMode.HALF_DOWN).longValue();
+        }
+
+        realizedCapitalGains.addCapitalGains(Money.of(termCurrency, gain));
+        realizedCapitalGains.addForexCaptialGains(Money.of(termCurrency, gainForex));
+
+        movingAverageCost -= averageCosts;
+        movingAverageCostForex -= averageCostsForex;
     }
 
     @Override

@@ -36,6 +36,11 @@ import name.abuchen.portfolio.util.LazyValue;
 
 public class Trade implements Adaptable
 {
+    /* package */ enum Direction
+    {
+        INFERRED, LONG, SHORT
+    }
+
     private static final class CollateralLot
     {
         private long shares;
@@ -54,6 +59,7 @@ public class Trade implements Adaptable
     private LocalDateTime end;
     private final long shares;
     private final boolean shortAssigned;
+    private final boolean longAssigned;
 
     /**
      * Real closing transaction, or null for open trades. Set by the collector
@@ -61,6 +67,7 @@ public class Trade implements Adaptable
      * {@link ClientTransactionFilter} requires the original object.
      */
     private PortfolioTransaction realClosingTransaction;
+    private TransactionPair<PortfolioTransaction> assignedClosingTransaction;
 
     private List<TransactionPair<PortfolioTransaction>> transactions = new ArrayList<>();
 
@@ -76,20 +83,26 @@ public class Trade implements Adaptable
 
     public Trade(Security security, Portfolio portfolio, long shares)
     {
-        this(security, portfolio, shares, false);
+        this(security, portfolio, shares, Direction.INFERRED);
     }
 
-    /* package */ Trade(Security security, Portfolio portfolio, long shares, boolean shortAssigned)
+    /* package */ Trade(Security security, Portfolio portfolio, long shares, Direction direction)
+    {
+        this(security, portfolio, shares, direction == Direction.SHORT, direction == Direction.LONG);
+    }
+
+    private Trade(Security security, Portfolio portfolio, long shares, boolean shortAssigned, boolean longAssigned)
     {
         this.security = security;
         this.shares = shares;
         this.portfolio = portfolio;
         this.shortAssigned = shortAssigned;
+        this.longAssigned = longAssigned;
     }
 
     public boolean isLong()
     {
-        return !shortAssigned && transactions.get(0).getTransaction().getType().isPurchase();
+        return longAssigned || (!shortAssigned && transactions.getFirst().getTransaction().getType().isPurchase());
     }
 
     /* package */ void calculate(Client client, CurrencyConverter converter, SnapshotCache snapshotCache)
@@ -154,6 +167,9 @@ public class Trade implements Adaptable
                             .sum() / (double) shares);
         }
 
+        if (longAssigned && end != null)
+            assignedClosingTransaction = transactions.getLast();
+
         if (shortAssigned)
         {
             // The matching cover purchase remains the last leg even at the same time.
@@ -167,8 +183,11 @@ public class Trade implements Adaptable
             Collections.sort(transactions, TransactionPair.BY_DATE);
         }
 
-        // re-set start date from first entry after sorting
-        this.setStart(transactions.get(0).getTransaction().getDateTime());
+        // With a fixed direction, the first actual opening share determines the start.
+        var opening = !shortAssigned && !longAssigned ? transactions.getFirst()
+                        : transactions.stream().filter(t -> t.getTransaction().getShares() > 0
+                                        && t.getTransaction().getType().isPurchase() == isLong).findFirst().orElseThrow();
+        this.setStart(opening.getTransaction().getDateTime());
 
         calculateIRR(converter);
 
@@ -359,7 +378,9 @@ public class Trade implements Adaptable
      */
     public Optional<TransactionPair<PortfolioTransaction>> getClosingTransaction()
     {
-        return isClosed() ? Optional.of(transactions.get(transactions.size() - 1)) : Optional.empty();
+        if (!isClosed())
+            return Optional.empty();
+        return Optional.of(assignedClosingTransaction != null ? assignedClosingTransaction : getLastTransaction());
     }
 
     public Money getEntryValue()

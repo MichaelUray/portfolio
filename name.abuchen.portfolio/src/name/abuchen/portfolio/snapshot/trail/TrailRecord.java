@@ -85,6 +85,12 @@ public interface TrailRecord
                         numerator, value, this);
     }
 
+    /** Negates the booking, for example to establish the basis of a short sale. */
+    default TrailRecord negate()
+    {
+        return new DefaultTrail(null, "−", getShares(), getValue().multiply(-1), this); //$NON-NLS-1$
+    }
+
     default TrailRecord convert(Money value, ExchangeRate rate)
     {
         return new DefaultTrail(rate.getTime(),

@@ -1,34 +1,153 @@
 package name.abuchen.portfolio.snapshot.security;
 
+import java.math.BigInteger;
 import java.text.MessageFormat;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 import name.abuchen.portfolio.PortfolioLog;
 import name.abuchen.portfolio.model.Account;
 import name.abuchen.portfolio.model.AccountTransaction;
 import name.abuchen.portfolio.model.Client;
 import name.abuchen.portfolio.model.Portfolio;
+import name.abuchen.portfolio.model.PortfolioTransaction;
 import name.abuchen.portfolio.model.Security;
+import name.abuchen.portfolio.model.TransactionPair;
 import name.abuchen.portfolio.money.CurrencyConverter;
 import name.abuchen.portfolio.snapshot.ClientSnapshot;
 import name.abuchen.portfolio.snapshot.PortfolioSnapshot;
 import name.abuchen.portfolio.snapshot.SecurityPosition;
+import name.abuchen.portfolio.snapshot.ShortCandidates;
+import name.abuchen.portfolio.snapshot.filter.ReadOnlyClient;
+import name.abuchen.portfolio.snapshot.filter.ReadOnlyPortfolio;
 import name.abuchen.portfolio.util.Interval;
+import name.abuchen.portfolio.util.LazyValue;
 
 /* package */ class SecurityPerformanceSnapshotBuilder<T extends BaseSecurityPerformanceRecord>
 {
     private final Client client;
     private final CurrencyConverter converter;
     private final Interval interval;
+    private final Set<Security> shortCandidates;
 
     public SecurityPerformanceSnapshotBuilder(Client client, CurrencyConverter converter, Interval interval)
     {
         this.client = client;
         this.converter = converter;
         this.interval = interval;
+        this.shortCandidates = classifyShortCandidates();
+    }
+
+    private Set<Security> classifyShortCandidates()
+    {
+        var portfolios = client.getPortfolios();
+        var booked = portfolioTransactions(portfolios);
+        var originalPortfolios = portfolios.stream().map(ReadOnlyPortfolio::unwrap).distinct().toList();
+        var originals = portfolios.equals(originalPortfolios) ? booked : portfolioTransactions(originalPortfolios);
+
+        var source = ReadOnlyClient.unwrap(client);
+        var sourcePortfolios = source.getPortfolios();
+        var originalFile = new LazyValue<>(() -> portfolioTransactions(sourcePortfolios));
+        return booked.entrySet().stream().filter(entry -> {
+            var security = entry.getKey();
+            var transactions = entry.getValue();
+            var selected = ShortCandidates.classify(security, transactions);
+            var unweighted = originals.getOrDefault(security, List.of());
+            if (selected.candidate())
+                // Weight rounding alone must not trigger a short position.
+                return originals == booked || ShortCandidates.classify(security, unweighted).candidate();
+            if (sourcePortfolios.size() <= originalPortfolios.size() || selected.warning().isPresent())
+                return false;
+
+            if (!sameUnweightedBookings(transactions, unweighted))
+                return false;
+            var firstSale = firstIntradayShort(unweighted);
+            if (firstSale == null)
+                return false;
+
+            // A prior short in the source file permits an intraday short in this view.
+            var prior = originalFile.get().getOrDefault(security, List.of()).stream()
+                            .filter(pair -> pair.getTransaction().getDateTime().toLocalDate().isBefore(firstSale.toLocalDate()))
+                            .toList();
+            return ShortCandidates.classify(security, prior).candidate();
+        }).map(Map.Entry::getKey).collect(Collectors.toUnmodifiableSet());
+    }
+
+    private static boolean sameUnweightedBookings(List<TransactionPair<?>> selected, List<TransactionPair<?>> originals)
+    {
+        if (selected.size() != originals.size())
+            return false;
+        for (int i = 0; i < selected.size(); i++)
+        {
+            var pair = selected.get(i);
+            var originalPair = originals.get(i);
+            var booking = (PortfolioTransaction) pair.getTransaction();
+            var original = (PortfolioTransaction) originalPair.getTransaction();
+            // Hiding the reference account can convert a sale to an outward delivery.
+            if (ReadOnlyPortfolio.unwrap((Portfolio) pair.getOwner()) != originalPair.getOwner()
+                            || !booking.getDateTime().equals(original.getDateTime())
+                            || booking.getShares() != original.getShares()
+                            || booking.getType().isPurchase() != original.getType().isPurchase())
+                return false;
+        }
+        return true;
+    }
+
+    private record BookingDay(Portfolio portfolio, LocalDate date)
+    {
+        static BookingDay of(TransactionPair<?> pair)
+        {
+            return new BookingDay((Portfolio) pair.getOwner(), pair.getTransaction().getDateTime().toLocalDate());
+        }
+    }
+
+    private LocalDateTime firstIntradayShort(List<TransactionPair<?>> transactions)
+    {
+        // Clock order is unambiguous only when all bookings for the depot and day have times.
+        var untimedDays = transactions.stream().filter(pair -> {
+            var date = pair.getTransaction().getDateTime();
+            return date.getHour() == 0 && date.getMinute() == 0;
+        }).map(BookingDay::of).collect(Collectors.toSet());
+        var balances = new HashMap<Portfolio, BigInteger>();
+        var ordered = transactions.stream().sorted(Comparator.comparing(pair -> pair.getTransaction().getDateTime()))
+                        .toList();
+        for (var pair : ordered)
+        {
+            var day = BookingDay.of(pair);
+            var booking = (PortfolioTransaction) pair.getTransaction();
+            var shares = BigInteger.valueOf(booking.getShares());
+            var before = balances.getOrDefault(day.portfolio(), BigInteger.ZERO);
+            var balance = booking.getType().isPurchase() ? before.add(shares) : before.subtract(shares);
+            balances.put(day.portfolio(), balance);
+            if (booking.getType() == PortfolioTransaction.Type.SELL && before.signum() >= 0 && balance.signum() < 0
+                            && interval.contains(day.date()) && !untimedDays.contains(day))
+                return booking.getDateTime();
+        }
+        return null;
+    }
+
+    private Map<Security, List<TransactionPair<?>>> portfolioTransactions(List<Portfolio> portfolios)
+    {
+        var transactions = new HashMap<Security, List<TransactionPair<?>>>();
+        for (var portfolio : portfolios)
+        {
+            for (var transaction : portfolio.getTransactions())
+            {
+                if (transaction.getSecurity() != null && transaction.getDateTime() != null
+                                && !transaction.getDateTime().toLocalDate().isAfter(interval.getEnd()))
+                    transactions.computeIfAbsent(transaction.getSecurity(), security -> new ArrayList<>())
+                                    .add(new TransactionPair<>(portfolio, transaction));
+            }
+        }
+        return transactions;
     }
 
     public List<T> create(Class<T> type)
@@ -93,11 +212,11 @@ import name.abuchen.portfolio.util.Interval;
         try
         {
             var typeConstructor = type.getDeclaredConstructor(Client.class, Security.class, CurrencyConverter.class,
-                            Interval.class);
+                            Interval.class, boolean.class);
 
             for (Security s : client.getSecurities())
             {
-                records.put(s, typeConstructor.newInstance(client, s, converter, interval));
+                records.put(s, typeConstructor.newInstance(client, s, converter, interval, shortCandidates.contains(s)));
             }
         }
         catch (ReflectiveOperationException e)
@@ -150,8 +269,8 @@ import name.abuchen.portfolio.util.Interval;
                             try
                             {
                                 var typeConstructor = type.getDeclaredConstructor(Client.class, Security.class,
-                                                CurrencyConverter.class, Interval.class);
-                                return typeConstructor.newInstance(client, s, converter, interval);
+                                                CurrencyConverter.class, Interval.class, boolean.class);
+                                return typeConstructor.newInstance(client, s, converter, interval, shortCandidates.contains(s));
                             }
                             catch (ReflectiveOperationException e)
                             {

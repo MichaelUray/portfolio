@@ -131,6 +131,31 @@ import name.abuchen.portfolio.util.TextUtil;
  */
 public class SecuritiesPerformanceView extends AbstractFinanceView implements ReportingPeriodListener
 {
+    private String formatMoney(Money money)
+    {
+        return money == null ? null : Values.Money.format(money, getClient().getBaseCurrency());
+    }
+
+    private static Money openFifoCost(LazySecurityPerformanceRecord record)
+    {
+        return record.getOpenFifoCost(TaxesAndFees.INCLUDED).orElse(null);
+    }
+
+    private static Money openFifoGainsOnHoldings(LazySecurityPerformanceRecord record)
+    {
+        return record.getOpenFifoGainsOnHoldings().orElse(null);
+    }
+
+    private static Money unrealizedFifoGains(LazySecurityPerformanceRecord record)
+    {
+        return record.getOpenFifoCapitalGains().map(gains -> gains.getCapitalGains()).orElse(null);
+    }
+
+    private static Money unrealizedFifoGainsForex(LazySecurityPerformanceRecord record)
+    {
+        return record.getOpenFifoCapitalGains().map(gains -> gains.getForexCaptialGains()).orElse(null);
+    }
+
     /**
      * Enables aggregate operations (sum) on a list of records.
      */
@@ -157,6 +182,17 @@ public class SecuritiesPerformanceView extends AbstractFinanceView implements Re
 
         public Money sum(String currencyCode, Function<LazySecurityPerformanceRecord, Money> value)
         {
+            return sum(currencyCode, value, false);
+        }
+
+        public Money sumComplete(String currencyCode, Function<LazySecurityPerformanceRecord, Money> value)
+        {
+            return sum(currencyCode, value, true);
+        }
+
+        private Money sum(String currencyCode, Function<LazySecurityPerformanceRecord, Money> value,
+                        boolean requireComplete)
+        {
             var sum = MutableMoney.of(currencyCode);
 
             for (var r : records)
@@ -164,6 +200,8 @@ public class SecuritiesPerformanceView extends AbstractFinanceView implements Re
                 var v = value.apply(r);
                 if (v != null)
                     sum.add(v);
+                else if (requireComplete)
+                    return null;
             }
 
             return sum.toMoney();
@@ -1135,19 +1173,13 @@ public class SecuritiesPerformanceView extends AbstractFinanceView implements Re
         column.setDescription(Messages.ColumnPurchaseValue_Description + TextUtil.PARAGRAPH_BREAK
                         + Messages.DescriptionDataRelativeToReportingPeriod);
         column.setImage(Images.INTERVAL);
-        column.setLabelProvider(
-                        new RowElementLabelProvider(
-                                        r -> Values.Money.format(r.getCost(CostMethod.FIFO, TaxesAndFees.INCLUDED),
-                                                        getClient().getBaseCurrency()),
-                                        aggregate -> Values.Money.format(
-                                                        aggregate.sum(getClient().getBaseCurrency(),
-                                                                        r -> r.getCost(CostMethod.FIFO,
-                                                                                        TaxesAndFees.INCLUDED)),
-                                                        getClient().getBaseCurrency())));
+        column.setLabelProvider(new RowElementLabelProvider(r -> formatMoney(openFifoCost(r)),
+                        aggregate -> formatMoney(aggregate.sumComplete(getClient().getBaseCurrency(),
+                                        SecuritiesPerformanceView::openFifoCost))));
         column.setToolTipProvider(
                         element -> ((RowElement) element).explain(LazySecurityPerformanceRecord.Trails.FIFO_COST));
-        column.setSorter(ColumnViewerSorter.create(
-                        e -> ((LazySecurityPerformanceRecord) e).getCost(CostMethod.FIFO, TaxesAndFees.INCLUDED)));
+        column.setSorter(ColumnViewerSorter
+                        .create(e -> openFifoCost((LazySecurityPerformanceRecord) e)));
         recordColumns.addColumn(column);
 
         // cost value - moving average
@@ -1313,30 +1345,25 @@ public class SecuritiesPerformanceView extends AbstractFinanceView implements Re
         column = new Column("capitalgains", Messages.ColumnCapitalGains, SWT.RIGHT, 80); //$NON-NLS-1$
         column.setGroupLabel(Messages.GroupLabelPerformance);
         column.setDescription(Messages.ColumnCapitalGains_Description);
-        column.setLabelProvider(
-                        new RowElementLabelProvider(
-                                        new MoneyColorLabelProvider(
-                                                        element -> ((LazySecurityPerformanceRecord) element)
-                                                                        .getCapitalGainsOnHoldings(CostMethod.FIFO),
-                                                        getClient()),
-                                        aggregate -> Values.Money.format(
-                                                        aggregate.sum(getClient().getBaseCurrency(),
-                                                                        r -> r.getCapitalGainsOnHoldings(
-                                                                                        CostMethod.FIFO)),
-                                                        getClient().getBaseCurrency())));
+        column.setLabelProvider(new RowElementLabelProvider(
+                        new MoneyColorLabelProvider(
+                                        e -> openFifoGainsOnHoldings((LazySecurityPerformanceRecord) e), getClient()),
+                        aggregate -> formatMoney(aggregate.sumComplete(getClient().getBaseCurrency(),
+                                        SecuritiesPerformanceView::openFifoGainsOnHoldings))));
         column.setVisible(false);
         column.setSorter(ColumnViewerSorter
-                        .create(e -> ((LazySecurityPerformanceRecord) e).getCapitalGainsOnHoldings(CostMethod.FIFO)));
+                        .create(e -> openFifoGainsOnHoldings((LazySecurityPerformanceRecord) e)));
         recordColumns.addColumn(column);
 
         column = new Column("capitalgains%", Messages.ColumnCapitalGainsPercent, SWT.RIGHT, 80); //$NON-NLS-1$
         column.setGroupLabel(Messages.GroupLabelPerformance);
-        column.setDescription(Messages.ColumnCapitalGainsPercent_Description);
+        column.setDescription(Messages.ColumnCapitalGainsPercent_Description + TextUtil.PARAGRAPH_BREAK
+                        + Messages.ColumnCapitalGainsShortPercent_Description);
         column.setLabelProvider(new RowElementLabelProvider(new NumberColorLabelProvider<>(Values.Percent2,
-                        r -> ((LazySecurityPerformanceRecord) r).getCapitalGainsOnHoldingsPercent(CostMethod.FIFO))));
+                        r -> ((LazySecurityPerformanceRecord) r).getOpenFifoGainsOnHoldingsPercent().orElse(null))));
         column.setVisible(false);
         column.setSorter(ColumnViewerSorter.create(
-                        e -> ((LazySecurityPerformanceRecord) e).getCapitalGainsOnHoldingsPercent(CostMethod.FIFO)));
+                        e -> ((LazySecurityPerformanceRecord) e).getOpenFifoGainsOnHoldingsPercent().orElse(null)));
         recordColumns.addColumn(column);
 
         column = new Column("capitalgainsmvavg", Messages.ColumnCapitalGainsMovingAverage, SWT.RIGHT, 80); //$NON-NLS-1$
@@ -1361,7 +1388,8 @@ public class SecuritiesPerformanceView extends AbstractFinanceView implements Re
         column = new Column("capitalgainsmvavg%", Messages.ColumnCapitalGainsMovingAveragePercent, SWT.RIGHT, 80); //$NON-NLS-1$
         column.setGroupLabel(Messages.GroupLabelPerformance);
         column.setMenuLabel(Messages.ColumnCapitalGainsMovingAveragePercent_MenuLabel);
-        column.setDescription(Messages.ColumnCapitalGainsMovingAveragePercent_Description);
+        column.setDescription(Messages.ColumnCapitalGainsMovingAveragePercent_Description + TextUtil.PARAGRAPH_BREAK
+                        + Messages.ColumnCapitalGainsShortPercent_Description);
         column.setLabelProvider(new RowElementLabelProvider(
                         new NumberColorLabelProvider<>(Values.Percent2, r -> ((LazySecurityPerformanceRecord) r)
                                         .getCapitalGainsOnHoldingsPercent(CostMethod.MOVING_AVERAGE))));
@@ -1390,7 +1418,9 @@ public class SecuritiesPerformanceView extends AbstractFinanceView implements Re
         column.setMenuLabel(Messages.ColumnAbsolutePerformancePercent_MenuLabel);
         column.setGroupLabel(Messages.GroupLabelPerformance);
         column.setLabelProvider(new RowElementLabelProvider(new NumberColorLabelProvider<>(Values.Percent2,
-                        r -> ((LazySecurityPerformanceRecord) r).getDeltaPercent())));
+                        r -> ((LazySecurityPerformanceRecord) r).getDeltaPercent(),
+                        r -> ((LazySecurityPerformanceRecord) r).getDeltaPercent() == null
+                                        ? Messages.ColumnAbsolutePerformancePercent_ShortUnavailable : null)));
         column.setSorter(ColumnViewerSorter.create(e -> ((LazySecurityPerformanceRecord) e).getDeltaPercent()));
         column.setVisible(false);
         recordColumns.addColumn(column);
@@ -1446,45 +1476,29 @@ public class SecuritiesPerformanceView extends AbstractFinanceView implements Re
         column.setDescription(Messages.ColumnUnrealizedCapitalGains_Description + TextUtil.PARAGRAPH_BREAK
                         + Messages.ColumnCapitalGainsGeneric_Description);
 
-        column.setLabelProvider(
-                        new RowElementLabelProvider(
-                                        new MoneyColorLabelProvider(element -> ((LazySecurityPerformanceRecord) element)
-                                                        .getUnrealizedCapitalGains(CostMethod.FIFO).getCapitalGains(),
-                                                        getClient()),
-                                        aggregate -> Values.Money.format(
-                                                        aggregate.sum(getClient().getBaseCurrency(),
-                                                                        r -> r.getUnrealizedCapitalGains(
-                                                                                        CostMethod.FIFO)
-                                                                                        .getCapitalGains()),
-                                                        getClient().getBaseCurrency())));
+        column.setLabelProvider(new RowElementLabelProvider(
+                        new MoneyColorLabelProvider(e -> unrealizedFifoGains((LazySecurityPerformanceRecord) e),
+                                        getClient()),
+                        aggregate -> formatMoney(aggregate.sumComplete(getClient().getBaseCurrency(),
+                                        SecuritiesPerformanceView::unrealizedFifoGains))));
         column.setToolTipProvider(element -> ((RowElement) element)
                         .explain(LazySecurityPerformanceRecord.Trails.UNREALIZED_CAPITAL_GAINS));
         column.setVisible(false);
-        column.setSorter(ColumnViewerSorter.create(element -> ((LazySecurityPerformanceRecord) element)
-                        .getUnrealizedCapitalGains(CostMethod.FIFO).getCapitalGains()));
+        column.setSorter(ColumnViewerSorter.create(e -> unrealizedFifoGains((LazySecurityPerformanceRecord) e)));
         recordColumns.addColumn(column);
 
         column = new Column("ucgforex", //$NON-NLS-1$
                         Messages.ColumnCurrencyGains + " / " + Messages.ColumnUnrealizedCapitalGains, SWT.RIGHT, 80); //$NON-NLS-1$
         column.setGroupLabel(Messages.LabelCapitalGains);
-        column.setLabelProvider(
-                        new RowElementLabelProvider(
-                                        new MoneyColorLabelProvider(
-                                                        element -> ((LazySecurityPerformanceRecord) element)
-                                                                        .getUnrealizedCapitalGains(CostMethod.FIFO)
-                                                                        .getForexCaptialGains(),
-                                                        getClient()),
-                                        aggregate -> Values.Money.format(
-                                                        aggregate.sum(getClient().getBaseCurrency(),
-                                                                        r -> r.getUnrealizedCapitalGains(
-                                                                                        CostMethod.FIFO)
-                                                                                        .getForexCaptialGains()),
-                                                        getClient().getBaseCurrency())));
+        column.setLabelProvider(new RowElementLabelProvider(
+                        new MoneyColorLabelProvider(e -> unrealizedFifoGainsForex((LazySecurityPerformanceRecord) e),
+                                        getClient()),
+                        aggregate -> formatMoney(aggregate.sumComplete(getClient().getBaseCurrency(),
+                                        SecuritiesPerformanceView::unrealizedFifoGainsForex))));
         column.setToolTipProvider(element -> ((RowElement) element)
                         .explain(LazySecurityPerformanceRecord.Trails.UNREALIZED_CAPITAL_GAINS_FOREX));
         column.setVisible(false);
-        column.setSorter(ColumnViewerSorter.create(element -> ((LazySecurityPerformanceRecord) element)
-                        .getUnrealizedCapitalGains(CostMethod.FIFO).getCapitalGains()));
+        column.setSorter(ColumnViewerSorter.create(e -> unrealizedFifoGains((LazySecurityPerformanceRecord) e)));
         recordColumns.addColumn(column);
 
         // Moving Average
@@ -1810,15 +1824,9 @@ public class SecuritiesPerformanceView extends AbstractFinanceView implements Re
                         + Messages.DescriptionDataRelativeToReportingPeriod);
         column.setGroupLabel(Messages.LabelClientFilterMenu);
         column.setImage(Images.INTERVAL);
-        column.setLabelProvider(
-                        new RowElementOptionLabelProvider(
-                                        r -> Values.Money.format(r.getCost(CostMethod.FIFO, TaxesAndFees.INCLUDED),
-                                                        getClient().getBaseCurrency()),
-                                        aggregate -> Values.Money.format(
-                                                        aggregate.sum(getClient().getBaseCurrency(),
-                                                                        r -> r.getCost(CostMethod.FIFO,
-                                                                                        TaxesAndFees.INCLUDED)),
-                                                        getClient().getBaseCurrency())));
+        column.setLabelProvider(new RowElementOptionLabelProvider(r -> formatMoney(openFifoCost(r)),
+                        aggregate -> formatMoney(aggregate.sumComplete(getClient().getBaseCurrency(),
+                                        SecuritiesPerformanceView::openFifoCost))));
         column.setToolTipProvider((element, option) -> {
             var row = (RowElement) element;
             if (!row.isRecord())
@@ -1829,7 +1837,7 @@ public class SecuritiesPerformanceView extends AbstractFinanceView implements Re
         column.setSorter(ColumnViewerSorter.createWithOption((element, option) -> {
             var dataRecord = model.getRecord(((LazySecurityPerformanceRecord) element).getSecurity(),
                             (ClientFilterMenu.Item) option);
-            return dataRecord == null ? null : dataRecord.getCost(CostMethod.FIFO, TaxesAndFees.INCLUDED);
+            return dataRecord == null ? null : openFifoCost(dataRecord);
         }));
         column.setVisible(false);
         recordColumns.addColumn(column);

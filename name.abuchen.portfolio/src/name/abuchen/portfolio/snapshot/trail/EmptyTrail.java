@@ -50,6 +50,12 @@ import name.abuchen.portfolio.money.Money;
     }
 
     @Override
+    public TrailRecord negate()
+    {
+        return this;
+    }
+
+    @Override
     public TrailRecord transfer(LocalDate date, TransactionOwner<?> source, TransactionOwner<?> target)
     {
         return this;

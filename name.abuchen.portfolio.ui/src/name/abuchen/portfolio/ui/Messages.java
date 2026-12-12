@@ -107,6 +107,7 @@ public class Messages extends NLS
     public static String ColumnAbsolutePerformancePercent_Description;
     public static String ColumnAbsolutePerformancePercent_MenuLabel;
     public static String ColumnAbsolutePerformancePercent_Option;
+    public static String ColumnAbsolutePerformancePercent_ShortUnavailable;
     public static String ColumnAccount;
     public static String ColumnAccountFrom;
     public static String ColumnAccountTo;
@@ -136,6 +137,7 @@ public class Messages extends NLS
     public static String ColumnCapitalGainsPercent;
     public static String ColumnCapitalGainsPercent_Description;
     public static String ColumnCapitalGainsPercent_Option;
+    public static String ColumnCapitalGainsShortPercent_Description;
     public static String ColumnCategoryKey;
     public static String ColumnChangeOnPrevious;
     public static String ColumnChangeOnPrevious_MenuLabel;
