@@ -1138,14 +1138,17 @@ paths:
         and `direction`: for a short trade profit is entry minus exit, and the
         share count is positive either way.
 
-        A security whose transactions do not reconcile — a sale covering more
-        shares than were held, a transfer of shares that are not there — is
-        reported in `warnings` and contributes no trades. Note a sale into an
-        account holding nothing is *not* such a case: it opens a short
-        position, reported as an open trade with `direction: short`. The request still
-        succeeds: one unreconcilable security, which an import can leave
-        behind, must not make the resource unreadable. **A client that ignores
-        `warnings` will read a partial list as a complete one.**
+        When the end-of-day holdings identify a short without ambiguity from
+        stock-split rounding, a sale through zero closes the long and opens a
+        short for the remaining shares. A purchase through zero closes the
+        short and opens a long for the remaining shares. A sale from a flat
+        position can open a short for the entire sale.
+
+        A security with transactions that do not reconcile, such as a transfer
+        without matching holdings, is reported in `warnings` and contributes no
+        trades. This includes an intraday oversale when the security does not
+        qualify for splitting. The request still succeeds. **A client that
+        ignores `warnings` will read a partial list as a complete one.**
       parameters:
         - $ref: "#/components/parameters/TradeStatus"
         - $ref: "#/components/parameters/TradeGrouping"
@@ -1239,14 +1242,17 @@ paths:
         and `direction`: for a short trade profit is entry minus exit, and the
         share count is positive either way.
 
-        A security whose transactions do not reconcile — a sale covering more
-        shares than were held, a transfer of shares that are not there — is
-        reported in `warnings` and contributes no trades. Note a sale into an
-        account holding nothing is *not* such a case: it opens a short
-        position, reported as an open trade with `direction: short`. The request still
-        succeeds: one unreconcilable security, which an import can leave
-        behind, must not make the resource unreadable. **A client that ignores
-        `warnings` will read a partial list as a complete one.**
+        When the end-of-day holdings identify a short without ambiguity from
+        stock-split rounding, a sale through zero closes the long and opens a
+        short for the remaining shares. A purchase through zero closes the
+        short and opens a long for the remaining shares. A sale from a flat
+        position can open a short for the entire sale.
+
+        A security with transactions that do not reconcile, such as a transfer
+        without matching holdings, is reported in `warnings` and contributes no
+        trades. This includes an intraday oversale when the security does not
+        qualify for splitting. The request still succeeds. **A client that
+        ignores `warnings` will read a partial list as a complete one.**
       parameters:
         - $ref: "#/components/parameters/TradeStatus"
         - $ref: "#/components/parameters/TradeGrouping"

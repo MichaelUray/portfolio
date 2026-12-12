@@ -417,15 +417,14 @@ public class TradesTest
     {
         var client = closedTrade();
 
-        // sells more than was ever bought: the collector gives up on this
-        // security. (A sale into an account holding *nothing* would not do -
-        // that opens a short position, see testSellWithoutHoldingsOpensAShort)
+        // The same-day purchase offsets the oversell.
         var broken = new SecurityBuilder().addTo(client);
         broken.setName("BROKEN");
 
         new PortfolioBuilder(client.getAccounts().get(0)) //
                         .buy(broken, "2026-02-01", Values.Share.factorize(10), Values.Amount.factorize(1000)) //
-                        .sell(broken, "2026-02-10", Values.Share.factorize(15), Values.Amount.factorize(1500)) //
+                        .sell(broken, "2026-02-10T10:00", Values.Share.factorize(15), Values.Amount.factorize(1500)) //
+                        .buy(broken, "2026-02-10T12:00", Values.Share.factorize(5), Values.Amount.factorize(500)) //
                         .addTo(client);
 
         var response = trades(client);

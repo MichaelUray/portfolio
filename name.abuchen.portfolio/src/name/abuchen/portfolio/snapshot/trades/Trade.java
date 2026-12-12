@@ -24,6 +24,7 @@ import name.abuchen.portfolio.model.TransactionPair;
 import name.abuchen.portfolio.money.CurrencyConverter;
 import name.abuchen.portfolio.money.Money;
 import name.abuchen.portfolio.money.MoneyCollectors;
+import name.abuchen.portfolio.money.Quote;
 import name.abuchen.portfolio.money.Values;
 import name.abuchen.portfolio.snapshot.filter.ClientTransactionFilter;
 import name.abuchen.portfolio.snapshot.filter.ReadOnlyPortfolio;
@@ -52,6 +53,7 @@ public class Trade implements Adaptable
     private LocalDateTime start;
     private LocalDateTime end;
     private final long shares;
+    private final boolean shortAssigned;
 
     /**
      * Real closing transaction, or null for open trades. Set by the collector
@@ -74,14 +76,20 @@ public class Trade implements Adaptable
 
     public Trade(Security security, Portfolio portfolio, long shares)
     {
+        this(security, portfolio, shares, false);
+    }
+
+    /* package */ Trade(Security security, Portfolio portfolio, long shares, boolean shortAssigned)
+    {
         this.security = security;
         this.shares = shares;
         this.portfolio = portfolio;
+        this.shortAssigned = shortAssigned;
     }
 
     public boolean isLong()
     {
-        return transactions.get(0).getTransaction().getType().isPurchase();
+        return !shortAssigned && transactions.get(0).getTransaction().getType().isPurchase();
     }
 
     /* package */ void calculate(Client client, CurrencyConverter converter, SnapshotCache snapshotCache)
@@ -94,14 +102,14 @@ public class Trade implements Adaptable
         // rate of that day
         this.entryValue = transactions.stream() //
                         .filter(t -> t.getTransaction().getType().isPurchase() == isLong)
-                        .map(t -> t.getTransaction().getMonetaryAmount(converter))
+                        .map(t -> AllocatedTradeTransaction.amountOf(t, converter))
                         .collect(MoneyCollectors.sum(converter.getTermCurrency()));
 
         // for purchases, getGrossValue() returns the value without taxes and
         // fees paid
         this.entryValueWithoutTaxesAndFees = transactions.stream() //
                         .filter(t -> t.getTransaction().getType().isPurchase() == isLong)
-                        .map(t -> t.getTransaction().getGrossValue(converter))
+                        .map(t -> AllocatedTradeTransaction.grossOf(t, converter))
                         .collect(MoneyCollectors.sum(converter.getTermCurrency()));
 
         if (end != null)
@@ -110,14 +118,14 @@ public class Trade implements Adaptable
             // (after) taxes and fees deducted
             this.exitValue = transactions.stream() //
                             .filter(t -> t.getTransaction().getType().isLiquidation() == isLong)
-                            .map(t -> t.getTransaction().getMonetaryAmount(converter))
+                            .map(t -> AllocatedTradeTransaction.amountOf(t, converter))
                             .collect(MoneyCollectors.sum(converter.getTermCurrency()));
 
             // for sales, getGrossValue() returns the sales proceeds without
             // (before) taxes and fees deducted
             this.exitValueWithoutTaxesAndFees = transactions.stream() //
                             .filter(t -> t.getTransaction().getType().isLiquidation() == isLong)
-                            .map(t -> t.getTransaction().getGrossValue(converter))
+                            .map(t -> AllocatedTradeTransaction.grossOf(t, converter))
                             .collect(MoneyCollectors.sum(converter.getTermCurrency()));
 
             this.holdingPeriod = Math.round(transactions.stream() //
@@ -146,9 +154,18 @@ public class Trade implements Adaptable
                             .sum() / (double) shares);
         }
 
-        // let's sort again because the list might not be sorted anymore due to
-        // transfers
-        Collections.sort(transactions, TransactionPair.BY_DATE);
+        if (shortAssigned)
+        {
+            // The matching cover purchase remains the last leg even at the same time.
+            int entryCount = end == null ? transactions.size() : transactions.size() - 1;
+            transactions.subList(0, entryCount).sort(TransactionPair.BY_DATE);
+        }
+        else
+        {
+            // let's sort again because the list might not be sorted anymore due to
+            // transfers
+            Collections.sort(transactions, TransactionPair.BY_DATE);
+        }
 
         // re-set start date from first entry after sorting
         this.setStart(transactions.get(0).getTransaction().getDateTime());
@@ -174,7 +191,7 @@ public class Trade implements Adaptable
         transactions.stream().forEach(t -> {
             dates.add(t.getTransaction().getDateTime().toLocalDate());
 
-            double amount = t.getTransaction().getMonetaryAmount(converter).getAmount() / Values.Amount.divider();
+            double amount = AllocatedTradeTransaction.amountOf(t, converter).getAmount() / Values.Amount.divider();
 
             if (t.getTransaction().getType().isPurchase() == isLong())
             {
@@ -310,6 +327,24 @@ public class Trade implements Adaptable
     public List<TransactionPair<PortfolioTransaction>> getTransactions()
     {
         return transactions;
+    }
+
+    /** Gross amount of a trade leg in the transaction currency. */
+    public static Money getTransactionGrossValue(TransactionPair<PortfolioTransaction> pair)
+    {
+        return AllocatedTradeTransaction.bookedGrossOf(pair);
+    }
+
+    /** Gross price of a trade leg in the transaction currency. */
+    public static Quote getTransactionGrossPricePerShare(TransactionPair<PortfolioTransaction> pair)
+    {
+        var transaction = pair.getTransaction();
+        if (!(pair instanceof AllocatedTradeTransaction))
+            return transaction.getGrossPricePerShare();
+
+        var gross = getTransactionGrossValue(pair);
+        return PortfolioTransaction.calculateGrossPricePerShare(gross.getCurrencyCode(), gross.getAmount(),
+                        transaction.getShares());
     }
 
     public TransactionPair<PortfolioTransaction> getLastTransaction()

@@ -971,6 +971,13 @@ public class ClientFactory
             default:
                 break;
         }
+
+        // An older writer can invalidate the exact share metadata from preview builds.
+        client.getProperties().keySet().removeIf(key -> key.startsWith("stock-split.exact-shares.")); //$NON-NLS-1$
+        client.getSecurities().stream().flatMap(Security::streamEvents)
+                        .filter(event -> event.getType() == SecurityEvent.Type.STOCK_SPLIT
+                                        && "stock-split-with-exact-shares".equals(event.getSource())) //$NON-NLS-1$
+                        .forEach(event -> event.setSource(null));
     }
 
     private static void fixAssetClassTypes(Client client)

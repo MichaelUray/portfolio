@@ -688,6 +688,11 @@ public final class Security implements Attributable, InvestmentVehicle
         return events;
     }
 
+    public Stream<SecurityEvent> streamEvents()
+    {
+        return events == null ? Stream.empty() : events.stream();
+    }
+
     public void addEvent(SecurityEvent event)
     {
         if (this.events == null)

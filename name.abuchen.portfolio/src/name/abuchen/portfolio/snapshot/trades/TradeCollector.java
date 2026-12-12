@@ -10,6 +10,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Optional;
 import java.util.stream.LongStream;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -27,7 +28,10 @@ import name.abuchen.portfolio.model.Security;
 import name.abuchen.portfolio.model.Transaction.Unit;
 import name.abuchen.portfolio.model.TransactionPair;
 import name.abuchen.portfolio.money.CurrencyConverter;
+import name.abuchen.portfolio.money.Money;
 import name.abuchen.portfolio.money.Values;
+import name.abuchen.portfolio.snapshot.ShortCandidates;
+import name.abuchen.portfolio.snapshot.filter.ReadOnlyClient;
 import name.abuchen.portfolio.snapshot.security.SnapshotCache;
 
 public class TradeCollector
@@ -123,9 +127,17 @@ public class TradeCollector
         this(client, converter, TradeGrouping.COMBINED, new SnapshotCache());
     }
 
+    public Optional<ShortCandidates.LegacySplitBalance> getPossibleLegacySplitRounding(Security security)
+    {
+        return ShortCandidates.classify(security, security.getTransactions(ReadOnlyClient.unwrap(client))).warning();
+    }
+
     public List<Trade> collect(Security security) throws TradeCollectorException
     {
         List<TransactionPair<?>> transactions = security.getTransactions(client);
+        var original = ReadOnlyClient.unwrap(client);
+        boolean shortCandidate = ShortCandidates.classify(security,
+                        original == client ? transactions : security.getTransactions(original)).candidate();
 
         Collections.sort(transactions, BY_DATE_AND_TYPE);
 
@@ -157,7 +169,7 @@ public class TradeCollector
                     if (openList.isEmpty() || openList.get(0).getTransaction().getType().isPurchase() == type.isPurchase())
                         openList.add(pair);
                     else
-                        trades.addAll(createNewTrades(openTransactions, pair));
+                        trades.addAll(createNewTrades(openTransactions, pair, shortCandidate));
                     break;
 
                 case TRANSFER_IN:
@@ -193,7 +205,8 @@ public class TradeCollector
 
                 for (var lot : position)
                 {
-                    var newTrade = new Trade(security, entry.getKey(), lot.getTransaction().getShares());
+                    var newTrade = new Trade(security, entry.getKey(), lot.getTransaction().getShares(),
+                                    shortCandidate && opensShort(lot));
                     newTrade.setStart(lot.getTransaction().getDateTime());
                     newTrade.getTransactions().add(lot);
 
@@ -204,7 +217,8 @@ public class TradeCollector
             {
                 long shares = position.stream().mapToLong(p -> p.getTransaction().getShares()).sum();
 
-                Trade newTrade = new Trade(security, entry.getKey(), shares);
+                Trade newTrade = new Trade(security, entry.getKey(), shares,
+                                shortCandidate && position.stream().anyMatch(TradeCollector::opensShort));
                 newTrade.setStart(position.get(0).getTransaction().getDateTime());
                 newTrade.getTransactions().addAll(position);
 
@@ -224,7 +238,7 @@ public class TradeCollector
      * lot ({@link TradeGrouping#PER_LOT}).
      */
     private List<Trade> createNewTrades(Map<Portfolio, List<TransactionPair<PortfolioTransaction>>> openTransactions,
-                    TransactionPair<PortfolioTransaction> pair) throws TradeCollectorException
+                    TransactionPair<PortfolioTransaction> pair, boolean shortCandidate) throws TradeCollectorException
     {
         List<TransactionPair<PortfolioTransaction>> open = openTransactions.get(pair.getOwner());
 
@@ -268,37 +282,51 @@ public class TradeCollector
             }
         }
 
+        // Transaction filters must refer to the original booking.
+        TransactionPair<PortfolioTransaction> closing = pair;
+
         if (sharesToDistribute > 0)
         {
-            throw new TradeCollectorException(TradeCollectorException.Reason.MISSING_HOLDINGS_FOR_SELL,
-                            MessageFormat.format(Messages.MsgErrorTradeCollector_MissingHoldingsForSell,
-                                            pair.getTransaction().getSecurity(), pair.getOwner(),
-                                            Values.Share.format(sharesToDistribute), pair));
+            long closedShares = pair.getTransaction().getShares() - sharesToDistribute;
+
+            if (!shortCandidate || closedShares <= 0)
+                throw new TradeCollectorException(TradeCollectorException.Reason.MISSING_HOLDINGS_FOR_SELL,
+                                MessageFormat.format(Messages.MsgErrorTradeCollector_MissingHoldingsForSell,
+                                                pair.getTransaction().getSecurity(), pair.getOwner(),
+                                                Values.Share.format(sharesToDistribute), pair));
+
+            var owner = (Portfolio) pair.getOwner();
+            var pieces = split(pair, List.of(owner, owner), new long[] { closedShares, sharesToDistribute }, true);
+
+            closing = pieces.get(0);
+            open.add(pieces.get(1));
         }
 
         // if no lot has been consumed at all (a closing transaction without
         // shares), there is nothing to distribute and both groupings create the
         // same single trade
         if (grouping == TradeGrouping.PER_LOT && !consumed.isEmpty())
-            return createTradePerLot(pair, consumed);
+            return createTradePerLot(pair, closing, consumed, shortCandidate);
         else
-            return List.of(createCombinedTrade(pair, consumed));
+            return List.of(createCombinedTrade(pair, closing, consumed, shortCandidate));
     }
 
     /**
      * Creates one trade holding all consumed lots and the closing transaction.
      */
     private Trade createCombinedTrade(TransactionPair<PortfolioTransaction> pair,
-                    List<TransactionPair<PortfolioTransaction>> consumed)
+                    TransactionPair<PortfolioTransaction> closing, List<TransactionPair<PortfolioTransaction>> consumed,
+                    boolean shortCandidate)
     {
         var newTrade = new Trade(pair.getTransaction().getSecurity(), (Portfolio) pair.getOwner(),
-                        pair.getTransaction().getShares());
+                        closing.getTransaction().getShares(),
+                        shortCandidate && consumed.stream().anyMatch(TradeCollector::opensShort));
 
         if (!consumed.isEmpty())
             newTrade.setStart(consumed.get(0).getTransaction().getDateTime());
 
         newTrade.getTransactions().addAll(consumed);
-        newTrade.getTransactions().add(pair);
+        newTrade.getTransactions().add(closing);
         newTrade.setEnd(pair.getTransaction().getDateTime());
         newTrade.setRealClosingTransaction(pair.getTransaction());
 
@@ -310,13 +338,14 @@ public class TradeCollector
      * split copy of the closing transaction.
      */
     private List<Trade> createTradePerLot(TransactionPair<PortfolioTransaction> pair,
-                    List<TransactionPair<PortfolioTransaction>> consumed)
+                    TransactionPair<PortfolioTransaction> closing, List<TransactionPair<PortfolioTransaction>> consumed,
+                    boolean shortCandidate)
     {
         // Split the closing transaction by the shares contributed by each
         // consumed lot.
 
         List<TransactionPair<PortfolioTransaction>> closingPieces = consumed.size() == 1 ? null
-                        : split(pair, Collections.nCopies(consumed.size(), (Portfolio) pair.getOwner()),
+                        : split(closing, Collections.nCopies(consumed.size(), (Portfolio) pair.getOwner()),
                                         consumed.stream().mapToLong(lot -> lot.getTransaction().getShares()).toArray());
 
         var answer = new ArrayList<Trade>();
@@ -326,11 +355,11 @@ public class TradeCollector
             TransactionPair<PortfolioTransaction> lot = consumed.get(ii);
 
             var newTrade = new Trade(pair.getTransaction().getSecurity(), (Portfolio) pair.getOwner(),
-                            lot.getTransaction().getShares());
+                            lot.getTransaction().getShares(), shortCandidate && opensShort(lot));
             newTrade.setStart(lot.getTransaction().getDateTime());
             newTrade.getTransactions().add(lot);
 
-            newTrade.getTransactions().add(closingPieces == null ? pair : closingPieces.get(ii));
+            newTrade.getTransactions().add(closingPieces == null ? closing : closingPieces.get(ii));
 
             newTrade.setEnd(pair.getTransaction().getDateTime());
 
@@ -343,6 +372,11 @@ public class TradeCollector
         }
 
         return answer;
+    }
+
+    private static boolean opensShort(TransactionPair<PortfolioTransaction> lot)
+    {
+        return lot.getTransaction().getShares() > 0 && lot.getTransaction().getType().isLiquidation();
     }
 
     private void moveOpenTransaction(Map<Portfolio, List<TransactionPair<PortfolioTransaction>>> openTransactions,
@@ -413,6 +447,12 @@ public class TradeCollector
     private List<TransactionPair<PortfolioTransaction>> split(TransactionPair<PortfolioTransaction> candidate,
                     List<Portfolio> newOwners, long[] weights)
     {
+        return split(candidate, newOwners, weights, false);
+    }
+
+    private List<TransactionPair<PortfolioTransaction>> split(TransactionPair<PortfolioTransaction> candidate,
+                    List<Portfolio> newOwners, long[] weights, boolean crossesZero)
+    {
         PortfolioTransaction t = candidate.getTransaction();
 
         if (newOwners.size() != weights.length)
@@ -441,6 +481,21 @@ public class TradeCollector
                             : new long[weights.length]);
         }
 
+        // Convert currency and determine gross amounts before splitting to avoid rounding fees twice.
+        boolean allocateBasis = crossesZero || candidate instanceof AllocatedTradeTransaction;
+        long[] netBasis = allocateBasis
+                        ? Apportionment.distribute(AllocatedTradeTransaction.amountOf(candidate, converter).getAmount(),
+                                        weights)
+                        : null;
+        long[] grossBasis = allocateBasis
+                        ? Apportionment.distribute(AllocatedTradeTransaction.grossOf(candidate, converter).getAmount(),
+                                        weights)
+                        : null;
+
+        long[] bookedGrossBasis = allocateBasis
+                        ? Apportionment.distribute(AllocatedTradeTransaction.bookedGrossOf(candidate).getAmount(), weights)
+                        : null;
+
         var answer = new ArrayList<TransactionPair<PortfolioTransaction>>();
 
         for (int ii = 0; ii < weights.length; ii++)
@@ -458,6 +513,13 @@ public class TradeCollector
             for (int jj = 0; jj < units.size(); jj++)
                 piece.getTransaction()
                                 .addUnit(units.get(jj).piece(unitAmounts.get(jj)[ii], unitForexAmounts.get(jj)[ii]));
+
+            if (allocateBasis)
+            {
+                String currency = converter.getTermCurrency();
+                piece = new AllocatedTradeTransaction(piece, Money.of(currency, netBasis[ii]),
+                                Money.of(currency, grossBasis[ii]), Money.of(t.getCurrencyCode(), bookedGrossBasis[ii]));
+            }
 
             answer.add(piece);
         }

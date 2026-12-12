@@ -404,8 +404,8 @@ public class TradesTableViewer
                     pair.withAccountTransaction().ifPresent(t -> row[1] = t.getTransaction().getType().toString());
                     pair.withPortfolioTransaction().ifPresent(t -> row[1] = t.getTransaction().getType().toString());
                     row[2] = pair.getTransaction().getShares();
-                    row[3] = pair.getTransaction().getGrossPricePerShare();
-                    row[4] = pair.getTransaction().getGrossValue();
+                    row[3] = Trade.getTransactionGrossPricePerShare(pair);
+                    row[4] = Trade.getTransactionGrossValue(pair);
                     row[5] = pair.getTransaction().getUnitSum(Unit.Type.FEE);
                     row[6] = pair.getTransaction().getUnitSum(Unit.Type.TAX);
                     row[7] = pair.getTransaction().getMonetaryAmount();

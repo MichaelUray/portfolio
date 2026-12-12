@@ -12,6 +12,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.text.MessageFormat;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.stream.Stream;
@@ -253,6 +254,37 @@ public class ClientFactoryTest
         var binary = new File(tempFolder.getRoot(), "client.portfolio");
         ClientFactory.saveAs(fromXml, binary, null, EnumSet.of(SaveFlag.BINARY, SaveFlag.COMPRESSED));
         assertEquals(expected, updatedAt(ClientFactory.load(binary, null, new NullProgressMonitor())));
+    }
+
+    @Test
+    public void testDiscardLegacySplitMetadataUponOpening() throws IOException
+    {
+        var client = new Client();
+        var security = new Security("Security", "EUR");
+        var split = new SecurityEvent(LocalDate.of(2020, 5, 5), SecurityEvent.Type.STOCK_SPLIT, "1:3");
+        split.setSource("stock-split-with-exact-shares");
+        var otherSplit = new SecurityEvent(LocalDate.of(2021, 5, 5), SecurityEvent.Type.STOCK_SPLIT, "1:2");
+        otherSplit.setSource("manual");
+        security.addEvent(split);
+        security.addEvent(otherSplit);
+        client.addSecurity(security);
+        client.setProperty("stock-split.exact-shares.legacy", "1/3");
+        client.setProperty("unrelated", "value");
+
+        for (var flags : List.of(EnumSet.of(SaveFlag.XML), EnumSet.of(SaveFlag.BINARY, SaveFlag.COMPRESSED)))
+        {
+            var file = tempFolder.newFile();
+            ClientFactory.saveAs(client, file, null, flags);
+            var reloaded = ClientFactory.load(file, null, new NullProgressMonitor());
+            assertFalse(reloaded.getProperties().containsKey("stock-split.exact-shares.legacy"));
+            assertEquals("value", reloaded.getProperty("unrelated"));
+
+            var events = reloaded.getSecurities().get(0).streamEvents().toList();
+            assertEquals(2, events.size());
+            assertEquals("1:3", events.get(0).getDetails());
+            assertNull(events.get(0).getSource());
+            assertEquals("manual", events.get(1).getSource());
+        }
     }
 
     @Test

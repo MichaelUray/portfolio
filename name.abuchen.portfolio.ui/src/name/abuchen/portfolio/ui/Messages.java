@@ -1158,6 +1158,7 @@ public class Messages extends NLS
     public static String MsgErrorPortfolioNotExist;
     public static String MsgErrorSavingIniFile;
     public static String MsgErrorTradeCollectionWithErrors;
+    public static String MsgTradeSplitRounding;
     public static String MsgErrorUpdating;
     public static String MsgHintNoAttributesConfigured;
     public static String MsgHintNoEvents;

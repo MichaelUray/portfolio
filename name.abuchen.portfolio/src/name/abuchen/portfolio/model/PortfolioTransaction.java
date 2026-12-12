@@ -201,12 +201,7 @@ public class PortfolioTransaction extends Transaction
         if (getShares() == 0)
             return Quote.of(getCurrencyCode(), 0);
 
-        long grossPrice = BigDecimal.valueOf(getGrossValueAmount()).movePointRight(Values.Quote.precisionDeltaToMoney()) //
-                        .movePointRight(Values.Share.precision()) //
-                        .divide(BigDecimal.valueOf(getShares()), Values.MC) //
-                        .setScale(0, RoundingMode.HALF_EVEN).longValue();
-
-        return Quote.of(getCurrencyCode(), grossPrice);
+        return calculateGrossPricePerShare(getCurrencyCode(), getGrossValueAmount(), getShares());
     }
 
     /**
@@ -226,12 +221,22 @@ public class PortfolioTransaction extends Transaction
         // transaction currency and not in security currency) we must convert
         // the gross value (instead of checking the unit type GROSS_VALUE)
 
-        long grossPrice = BigDecimal.valueOf(getGrossValue(converter).getAmount())
-                        .movePointRight(Values.Quote.precisionDeltaToMoney()) //
+        return calculateGrossPricePerShare(converter.getTermCurrency(), getGrossValue(converter).getAmount(),
+                        getShares());
+    }
+
+    /** The inputs use {@code Values.Amount} and {@code Values.Share} raw units. */
+    public static Quote calculateGrossPricePerShare(String currencyCode, long grossAmount, long shares)
+    {
+        if (shares == 0)
+            return Quote.of(currencyCode, 0);
+
+        long grossPrice = BigDecimal.valueOf(grossAmount).movePointRight(Values.Quote.precisionDeltaToMoney()) //
                         .movePointRight(Values.Share.precision()) //
-                        .divide(BigDecimal.valueOf(getShares()), Values.MC) //
+                        .divide(BigDecimal.valueOf(shares), Values.MC) //
                         .setScale(0, RoundingMode.HALF_EVEN).longValue();
-        return Quote.of(converter.getTermCurrency(), grossPrice);
+
+        return Quote.of(currencyCode, grossPrice);
     }
 
     @Override
