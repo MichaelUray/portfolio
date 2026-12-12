@@ -34,6 +34,7 @@ public class ClientClassificationFilter implements ClientFilter
 {
     private static class CalculationState
     {
+        private final ReadOnlyClient view;
         private final Map<Account, ReadOnlyAccount> account2readonly = new HashMap<>();
         private final Map<Portfolio, ReadOnlyPortfolio> portfolio2readonly = new HashMap<>();
 
@@ -41,8 +42,9 @@ public class ClientClassificationFilter implements ClientFilter
         private final Set<Security> categorizedSecurities = new HashSet<>();
         private final Map<InvestmentVehicle, BigDecimal> vehicle2weight = new HashMap<>();
 
-        public CalculationState(Classification classification)
+        public CalculationState(ReadOnlyClient view, Classification classification)
         {
+            this.view = view;
             classification.accept(new Visitor()
             {
                 @Override
@@ -111,7 +113,7 @@ public class ClientClassificationFilter implements ClientFilter
     {
         ReadOnlyClient pseudoClient = new ReadOnlyClient(client);
 
-        CalculationState state = new CalculationState(classification);
+        CalculationState state = new CalculationState(pseudoClient, classification);
 
         for (Account account : client.getAccounts())
         {
@@ -180,7 +182,7 @@ public class ClientClassificationFilter implements ClientFilter
                     break;
                 case TRANSFER_IN:
                     PortfolioTransferEntry entry = (PortfolioTransferEntry) t.getCrossEntry();
-                    ClientFilterHelper.recreateTransfer(entry, state.asReadOnly(entry.getSourcePortfolio()),
+                    ClientFilterHelper.recreateTransfer(state.view, entry, state.asReadOnly(entry.getSourcePortfolio()),
                                     state.asReadOnly(entry.getTargetPortfolio()), state.getWeight(t.getSecurity()));
                     break;
                 default:
@@ -222,6 +224,7 @@ public class ClientClassificationFilter implements ClientFilter
         t.getUnits().filter(u -> u.getType() != Unit.Type.TAX)
                         .forEach(u -> copy.getPortfolioTransaction().addUnit(value(u, commonWeight)));
 
+        ClientFilterHelper.markOrigin(state.view, t, copy.getPortfolioTransaction(), commonWeight);
         state.asReadOnly(portfolio).internalAddTransaction(copy.getPortfolioTransaction());
         state.asReadOnly(account).internalAddTransaction(copy.getAccountTransaction());
 
@@ -256,6 +259,8 @@ public class ClientClassificationFilter implements ClientFilter
             t.getUnits().filter(u -> u.getType() != Unit.Type.TAX)
                             .forEach(u -> tp.addUnit(value(u, securityWeight.subtract(commonWeight))));
 
+            ClientFilterHelper.markOrigin(state.view, t, tp, securityWeight.subtract(commonWeight));
+            state.view.internalRecordSplitPriceSource(t, copy.getPortfolioTransaction(), tp);
             state.asReadOnly(portfolio).internalAddTransaction(tp);
         }
     }
@@ -282,6 +287,7 @@ public class ClientClassificationFilter implements ClientFilter
         // copy all units (except for taxes) over to the new transaction
         t.getUnits().filter(u -> u.getType() != Unit.Type.TAX).forEach(u -> copy.addUnit(value(u, weight)));
 
+        ClientFilterHelper.markOrigin(state.view, t, copy, weight);
         state.asReadOnly(portfolio).internalAddTransaction(copy);
     }
 

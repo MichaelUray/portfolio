@@ -8,6 +8,7 @@ import java.util.function.Function;
 
 import name.abuchen.portfolio.model.Account;
 import name.abuchen.portfolio.model.AccountTransaction;
+import name.abuchen.portfolio.model.Classification;
 import name.abuchen.portfolio.model.Client;
 import name.abuchen.portfolio.model.Portfolio;
 import name.abuchen.portfolio.model.PortfolioTransaction;
@@ -54,14 +55,14 @@ public class ClientSecurityFilter implements ClientFilter
         for (Security security : securities)
         {
             pseudoClient.internalAddSecurity(security);
-            addSecurity(client, transformPortfolio, transformAccount, security);
+            addSecurity(pseudoClient, client, transformPortfolio, transformAccount, security);
         }
 
         return pseudoClient;
     }
 
     @SuppressWarnings("unchecked")
-    private void addSecurity(Client client, Function<Portfolio, ReadOnlyPortfolio> getPortfolio,
+    private void addSecurity(ReadOnlyClient view, Client client, Function<Portfolio, ReadOnlyPortfolio> getPortfolio,
                     Function<Account, ReadOnlyAccount> getAccount, Security security)
     {
         List<TransactionPair<?>> transactions = security.getTransactions(client);
@@ -69,36 +70,34 @@ public class ClientSecurityFilter implements ClientFilter
         for (TransactionPair<?> pair : transactions)
         {
             if (pair.getTransaction() instanceof PortfolioTransaction)
-                addPortfolioTransaction(getPortfolio, (TransactionPair<PortfolioTransaction>) pair);
+                addPortfolioTransaction(view, getPortfolio, (TransactionPair<PortfolioTransaction>) pair);
             else if (pair.getTransaction() instanceof AccountTransaction)
                 addAccountTransaction(getAccount, (TransactionPair<AccountTransaction>) pair);
         }
 
     }
 
-    private void addPortfolioTransaction(Function<Portfolio, ReadOnlyPortfolio> getPortfolio,
+    private void addPortfolioTransaction(ReadOnlyClient view, Function<Portfolio, ReadOnlyPortfolio> getPortfolio,
                     TransactionPair<PortfolioTransaction> pair)
     {
-        Type type = pair.getTransaction().getType();
-        switch (type)
+        var transaction = pair.getTransaction();
+        switch (transaction.getType())
         {
-            case BUY:
-            case DELIVERY_INBOUND:
-                getPortfolio.apply((Portfolio) pair.getOwner()).internalAddTransaction(
-                                convertToDelivery(pair.getTransaction(), PortfolioTransaction.Type.DELIVERY_INBOUND));
-                break;
-            case SELL:
-            case DELIVERY_OUTBOUND:
-                getPortfolio.apply((Portfolio) pair.getOwner()).internalAddTransaction(
-                                convertToDelivery(pair.getTransaction(), PortfolioTransaction.Type.DELIVERY_OUTBOUND));
+            case BUY, DELIVERY_INBOUND, SELL, DELIVERY_OUTBOUND:
+                var type = transaction.getType().isPurchase() ? Type.DELIVERY_INBOUND : Type.DELIVERY_OUTBOUND;
+                var delivery = convertToDelivery(transaction, type);
+                ClientFilterHelper.markOrigin(view, transaction, delivery,
+                                Classification.ONE_HUNDRED_PERCENT_BD);
+                getPortfolio.apply((Portfolio) pair.getOwner()).internalAddTransaction(delivery);
                 break;
             case TRANSFER_IN:
-                convertTransfer(getPortfolio, pair);
+                convertTransfer(view, getPortfolio, pair);
+                break;
             case TRANSFER_OUT:
                 // handled via TRANSFER_IN
                 break;
             default:
-                throw new IllegalArgumentException("unsupported type " + type); //$NON-NLS-1$
+                throw new IllegalArgumentException("unsupported type " + transaction.getType()); //$NON-NLS-1$
         }
     }
 
@@ -180,7 +179,7 @@ public class ClientSecurityFilter implements ClientFilter
         return pseudo;
     }
 
-    private void convertTransfer(Function<Portfolio, ReadOnlyPortfolio> getPortfolio,
+    private void convertTransfer(ReadOnlyClient view, Function<Portfolio, ReadOnlyPortfolio> getPortfolio,
                     TransactionPair<PortfolioTransaction> pair)
     {
         PortfolioTransferEntry entry = (PortfolioTransferEntry) pair.getTransaction().getCrossEntry();
@@ -188,6 +187,6 @@ public class ClientSecurityFilter implements ClientFilter
         ReadOnlyPortfolio source = getPortfolio.apply(entry.getSourcePortfolio());
         ReadOnlyPortfolio target = getPortfolio.apply(entry.getTargetPortfolio());
 
-        ClientFilterHelper.recreateTransfer(entry, source, target);
+        ClientFilterHelper.recreateTransfer(view, entry, source, target);
     }
 }

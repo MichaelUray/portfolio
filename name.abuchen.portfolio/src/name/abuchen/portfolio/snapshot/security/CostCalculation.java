@@ -20,6 +20,7 @@ import name.abuchen.portfolio.money.CurrencyConverter;
 import name.abuchen.portfolio.money.Money;
 import name.abuchen.portfolio.money.Values;
 import name.abuchen.portfolio.snapshot.SecurityPosition;
+import name.abuchen.portfolio.snapshot.filter.WeightedPositionProjection;
 import name.abuchen.portfolio.snapshot.trail.TrailRecord;
 
 /* package */class CostCalculation extends Calculation
@@ -129,6 +130,9 @@ import name.abuchen.portfolio.snapshot.trail.TrailRecord;
         long tax = t.getUnitSum(Unit.Type.TAX, converter).getAmount();
         fees += fee;
         taxes += tax;
+
+        if (shortCandidate && WeightedPositionProjection.isRoundedToZero(t))
+            return;
 
         switch (t.getType())
         {

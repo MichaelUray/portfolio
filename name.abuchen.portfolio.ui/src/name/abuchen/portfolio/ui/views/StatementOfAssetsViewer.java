@@ -109,6 +109,7 @@ import name.abuchen.portfolio.ui.util.viewers.ColumnViewerSorter;
 import name.abuchen.portfolio.ui.util.viewers.CopyPasteSupport;
 import name.abuchen.portfolio.ui.util.viewers.DateLabelProvider;
 import name.abuchen.portfolio.ui.util.viewers.OptionLabelProvider;
+import name.abuchen.portfolio.ui.util.viewers.ParameterizedColumnLabelProvider;
 import name.abuchen.portfolio.ui.util.viewers.ReportingPeriodColumnOptions;
 import name.abuchen.portfolio.ui.util.viewers.SafeTableColumnLayout;
 import name.abuchen.portfolio.ui.util.viewers.SharesLabelProvider;
@@ -276,7 +277,7 @@ public class StatementOfAssetsViewer
                 return;
 
             // performance for securities
-            var snapshot = LazySecurityPerformanceSnapshot.create(filteredClient, converter.with(currencyCode),
+            var snapshot = LazySecurityPerformanceSnapshot.createForSecuritiesView(filteredClient, converter.with(currencyCode),
                             interval);
 
             Map<Security, LazySecurityPerformanceRecord> map = snapshot.getRecords().stream()
@@ -922,9 +923,12 @@ public class StatementOfAssetsViewer
         column = new Column("capitalgains%", Messages.ColumnCapitalGainsPercent, SWT.RIGHT, 80); //$NON-NLS-1$
         labelProvider = new ReportingPeriodLabelProvider(
                         record -> record.getCapitalGainsOnHoldingsPercent(CostMethod.FIFO));
-        column.setOptions(new ReportingPeriodColumnOptions(Messages.ColumnCapitalGainsPercent_Option, options));
+        var capitalGainsPercentDescription = Messages.ColumnCapitalGainsPercent_Description
+                        + TextUtil.PARAGRAPH_BREAK + Messages.ColumnCapitalGainsShortPercent_Description;
+        column.setOptions(new ReportingPeriodColumnOptions(Messages.ColumnCapitalGainsPercent_Option, options,
+                        capitalGainsPercentDescription));
         column.setGroupLabel(Messages.GroupLabelPerformance);
-        column.setDescription(Messages.ColumnCapitalGainsPercent_Description);
+        column.setDescription(capitalGainsPercentDescription);
         column.setLabelProvider(labelProvider);
         column.setSorter(ColumnViewerSorter.create(new ElementComparator(labelProvider)));
         column.setVisible(false);
@@ -944,10 +948,12 @@ public class StatementOfAssetsViewer
         column = new Column("capitalgainsmvavg%", Messages.ColumnCapitalGainsMovingAveragePercent, SWT.RIGHT, 80); //$NON-NLS-1$
         labelProvider = new ReportingPeriodLabelProvider(
                         record -> record.getCapitalGainsOnHoldingsPercent(CostMethod.MOVING_AVERAGE));
-        column.setOptions(new ReportingPeriodColumnOptions(Messages.ColumnCapitalGainsMovingAveragePercent_Option,
-                        options));
+        var capitalGainsMovingAveragePercentDescription = Messages.ColumnCapitalGainsMovingAveragePercent_Description
+                        + TextUtil.PARAGRAPH_BREAK + Messages.ColumnCapitalGainsShortPercent_Description;
+        column.setOptions(new ReportingPeriodColumnOptions(Messages.ColumnCapitalGainsMovingAveragePercent_Option, options,
+                        capitalGainsMovingAveragePercentDescription));
         column.setGroupLabel(Messages.GroupLabelPerformance);
-        column.setDescription(Messages.ColumnCapitalGainsMovingAveragePercent_Description);
+        column.setDescription(capitalGainsMovingAveragePercentDescription);
         column.setLabelProvider(labelProvider);
         column.setSorter(ColumnViewerSorter.create(new ElementComparator(labelProvider)));
         column.setVisible(false);
@@ -964,12 +970,12 @@ public class StatementOfAssetsViewer
         support.addColumn(column);
 
         column = new Column("delta%", Messages.ColumnAbsolutePerformancePercent_MenuLabel, SWT.RIGHT, 80); //$NON-NLS-1$
-        labelProvider = new ReportingPeriodLabelProvider(LazySecurityPerformanceRecord::getDeltaPercent);
+        var percentLabel = new ReportingPeriodLabelProvider(LazySecurityPerformanceRecord::getDeltaPercent);
         column.setOptions(new ReportingPeriodColumnOptions(Messages.ColumnAbsolutePerformancePercent_Option, options));
         column.setGroupLabel(Messages.GroupLabelPerformance);
         column.setDescription(Messages.ColumnAbsolutePerformancePercent_Description);
-        column.setLabelProvider(labelProvider);
-        column.setSorter(ColumnViewerSorter.create(new ElementComparator(labelProvider)));
+        column.setLabelProvider(() -> new DeltaPercentLabelProvider(percentLabel));
+        column.setSorter(ColumnViewerSorter.create(new ElementComparator(percentLabel)));
         column.setVisible(false);
         support.addColumn(column);
     }
@@ -1722,6 +1728,55 @@ public class StatementOfAssetsViewer
             return collector.apply(elements.filter(Element::isSecurity) //
                             .map(child -> getValue(child, currencyCode, interval)) //
                             .filter(Objects::nonNull));
+        }
+    }
+
+    private final class DeltaPercentLabelProvider extends ParameterizedColumnLabelProvider<ReportingPeriod>
+    {
+        private final ReportingPeriodLabelProvider delegate;
+
+        DeltaPercentLabelProvider(ReportingPeriodLabelProvider delegate)
+        {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public String getText(Object element)
+        {
+            return delegate.getText(element, getOption());
+        }
+
+        @Override
+        public Color getForeground(Object element)
+        {
+            return delegate.getForeground(element, getOption());
+        }
+
+        @Override
+        public Image getImage(Object element)
+        {
+            return delegate.getImage(element, getOption());
+        }
+
+        @Override
+        public Font getFont(Object element)
+        {
+            return delegate.getFont(element, getOption());
+        }
+
+        @Override
+        public String getToolTipText(Object element)
+        {
+            if (!(element instanceof Element row) || !row.isSecurity())
+                return null;
+
+            var option = getOption();
+            var interval = option == null ? model.getGlobalInterval() : option.toInterval(model.getDate());
+            var currency = model.getCurrencyConverter().getTermCurrency();
+            model.calculatePerformanceAndInjectIntoElements(currency, interval);
+            var record = row.getPerformance(currency, interval);
+            return record != null && record.getDeltaPercent() == null
+                            ? Messages.ColumnAbsolutePerformancePercent_ShortUnavailable : null;
         }
     }
 

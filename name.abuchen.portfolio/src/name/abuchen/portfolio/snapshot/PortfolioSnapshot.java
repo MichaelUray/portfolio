@@ -1,9 +1,13 @@
 package name.abuchen.portfolio.snapshot;
 
 import java.time.LocalDate;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Predicate;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 
 import name.abuchen.portfolio.Messages;
@@ -22,13 +26,32 @@ import name.abuchen.portfolio.snapshot.filter.ReadOnlyPortfolio;
 
 public class PortfolioSnapshot
 {
+    // Projected bookings have a new identity on each calculation.
+    static final Comparator<PortfolioTransaction> BY_WEIGHTED_FALLBACK = Comparator
+                    .comparing(PortfolioTransaction::getDateTime).thenComparingLong(PortfolioTransaction::getAmount);
+
     // //////////////////////////////////////////////////////////////
     // factory methods
     // //////////////////////////////////////////////////////////////
 
     public static PortfolioSnapshot create(Portfolio portfolio, CurrencyConverter converter, LocalDate date)
     {
-        List<SecurityPosition> positions = portfolio.getTransactions() //
+        return create(portfolio, converter, date, portfolio.getTransactions(), UnaryOperator.identity(),
+                        security -> false);
+    }
+
+    public static PortfolioSnapshot create(Portfolio portfolio, CurrencyConverter converter, LocalDate date,
+                    List<PortfolioTransaction> transactions, UnaryOperator<PortfolioTransaction> priceSource)
+    {
+        return create(portfolio, converter, date, transactions, priceSource, security -> false);
+    }
+
+    public static PortfolioSnapshot create(Portfolio portfolio, CurrencyConverter converter, LocalDate date,
+                    List<PortfolioTransaction> transactions, UnaryOperator<PortfolioTransaction> priceSource,
+                    Predicate<Security> weighted)
+    {
+        var flatPositionPrices = new HashMap<Security, SecurityPrice>();
+        List<SecurityPosition> positions = transactions //
                         .stream() //
                         .filter(t -> !t.getDateTime().toLocalDate().isAfter(date)) //
                         .collect(Collectors.groupingBy(PortfolioTransaction::getSecurity)) //
@@ -43,27 +66,37 @@ public class PortfolioSnapshot
                                 // transaction
                                 List<PortfolioTransaction> tx = e.getValue();
 
-                                Optional<PortfolioTransaction> last = tx.stream()
-                                                .sorted(Transaction.BY_DATE.reversed()).findFirst();
+                                Comparator<? super PortfolioTransaction> byDate = weighted.test(e.getKey())
+                                                ? BY_WEIGHTED_FALLBACK : Transaction.BY_DATE;
+                                Optional<PortfolioTransaction> last = tx.stream().max(byDate);
 
                                 if (last.isPresent())
                                 {
-                                    PortfolioTransaction t = last.get();
+                                    PortfolioTransaction t = priceSource.apply(last.get());
                                     price = new SecurityPrice(t.getDateTime().toLocalDate(),
                                                     t.getGrossPricePerShare(
                                                                     converter.with(e.getKey().getCurrencyCode()))
                                                                     .getAmount());
                                 }
                             }
-                            return new SecurityPosition(e.getKey(), converter, price, e.getValue()); //
+                            var position = new SecurityPosition(e.getKey(), converter, price, e.getValue());
+                            if (position.getShares() == 0 && weighted.test(e.getKey()))
+                                flatPositionPrices.put(e.getKey(), price);
+                            return position;
                         }) //
                         .filter(p -> p.getShares() != 0) //
                         .collect(Collectors.toList());
 
-        return new PortfolioSnapshot(portfolio, converter, date, positions);
+        return new PortfolioSnapshot(portfolio, converter, date, positions, transactions, flatPositionPrices);
     }
 
     public static PortfolioSnapshot merge(List<PortfolioSnapshot> snapshots, CurrencyConverter converter)
+    {
+        return merge(snapshots, converter, UnaryOperator.identity(), security -> false);
+    }
+
+    public static PortfolioSnapshot merge(List<PortfolioSnapshot> snapshots, CurrencyConverter converter,
+                    UnaryOperator<PortfolioTransaction> priceSource, Predicate<Security> weighted)
     {
         if (snapshots.isEmpty())
             throw new IllegalArgumentException("Error: PortfolioSnapshots to be merged must not be empty"); //$NON-NLS-1$
@@ -87,9 +120,10 @@ public class PortfolioSnapshot
         referenceAccount.setCurrencyCode(converter.getTermCurrency());
         portfolio.setReferenceAccount(referenceAccount);
 
-        snapshots.forEach(s -> portfolio.addAllTransaction(s.getPortfolio().getTransactions()));
+        snapshots.forEach(s -> portfolio.addAllTransaction(s.transactions));
 
-        return create(portfolio, snapshots.get(0).getCurrencyConverter(), snapshots.get(0).getTime());
+        return create(portfolio, snapshots.getFirst().getCurrencyConverter(), snapshots.getFirst().getTime(),
+                        portfolio.getTransactions(), priceSource, weighted);
     }
 
     // //////////////////////////////////////////////////////////////
@@ -100,14 +134,19 @@ public class PortfolioSnapshot
     private final CurrencyConverter converter;
     private final LocalDate date;
     private final List<SecurityPosition> positions;
+    private final List<PortfolioTransaction> transactions;
+    private final Map<Security, SecurityPrice> flatPositionPrices;
 
     private PortfolioSnapshot(Portfolio source, CurrencyConverter converter, LocalDate date,
-                    List<SecurityPosition> positions)
+                    List<SecurityPosition> positions, List<PortfolioTransaction> transactions,
+                    Map<Security, SecurityPrice> flatPositionPrices)
     {
         this.portfolio = source;
         this.converter = converter;
         this.date = date;
         this.positions = positions;
+        this.transactions = transactions;
+        this.flatPositionPrices = flatPositionPrices;
     }
 
     public Portfolio getPortfolio()
@@ -142,6 +181,14 @@ public class PortfolioSnapshot
     public Map<Security, SecurityPosition> getPositionsBySecurity()
     {
         return positions.stream().collect(Collectors.toMap(SecurityPosition::getSecurity, p -> p));
+    }
+
+    public Map<Security, SecurityPrice> getValuationPrices()
+    {
+        var prices = new HashMap<>(flatPositionPrices);
+        for (var position : positions)
+            prices.put(position.getSecurity(), position.getPrice());
+        return prices;
     }
 
     public Money getValue()

@@ -116,8 +116,29 @@ public final class LazySecurityPerformanceRecord extends BaseSecurityPerformance
         return index.getVolatility();
     });
 
-    private final LazyValue<DeltaCalculation> deltaCalculation = new LazyValue<>(
-                    () -> Calculation.perform(DeltaCalculation.class, converter, security, lineItems));
+    private final LazyValue<DeltaCalculation> deltaCalculation = new LazyValue<>(this::calculateDelta);
+
+    private boolean jointOpeningValuation;
+    private boolean jointClosingValuation;
+
+    void useJointValuation(boolean opening)
+    {
+        if (opening)
+            jointOpeningValuation = true;
+        else
+            jointClosingValuation = true;
+    }
+
+    private DeltaCalculation calculateDelta()
+    {
+        var calculation = new DeltaCalculation(jointOpeningValuation, jointClosingValuation);
+        Calculation.perform(calculation, converter, security, lineItems);
+        if (jointOpeningValuation)
+            calculation.addOpeningValuation(getOpeningValue());
+        if (jointClosingValuation)
+            calculation.addClosingValuation(getMarketValue());
+        return calculation;
+    }
 
     /**
      * delta = market value + sells + dividends - purchase costs

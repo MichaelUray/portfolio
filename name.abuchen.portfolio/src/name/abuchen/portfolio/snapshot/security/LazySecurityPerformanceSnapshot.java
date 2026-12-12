@@ -8,6 +8,7 @@ import name.abuchen.portfolio.model.Client;
 import name.abuchen.portfolio.model.Security;
 import name.abuchen.portfolio.money.CurrencyConverter;
 import name.abuchen.portfolio.snapshot.ClientSnapshot;
+import name.abuchen.portfolio.snapshot.filter.WeightedPositionProjection;
 import name.abuchen.portfolio.util.Interval;
 
 public class LazySecurityPerformanceSnapshot
@@ -27,12 +28,28 @@ public class LazySecurityPerformanceSnapshot
         return new LazySecurityPerformanceSnapshot(records);
     }
 
+    public static LazySecurityPerformanceSnapshot createForSecuritiesView(Client client, CurrencyConverter converter,
+                    Interval interval)
+    {
+        var capped = interval.capEnd(LocalDate.now());
+        var projection = WeightedPositionProjection.forValuation(client, capped.getEnd());
+        if (!projection.hasWeightedShares())
+            return createUncapped(client, converter, capped);
+
+        var opening = ClientSnapshot.create(client, converter, capped.getStart());
+        var closing = ClientSnapshot.createWithProjection(client, converter, capped.getEnd(), null, projection);
+        var records = new SecurityPerformanceSnapshotBuilder<LazySecurityPerformanceRecord>(client, converter, capped,
+                        projection).create(LazySecurityPerformanceRecord.class, opening, closing);
+        return new LazySecurityPerformanceSnapshot(records);
+    }
+
     /** Does not cap the interval: it must match the given valuations. */
     public static LazySecurityPerformanceSnapshot create(Client client, CurrencyConverter converter, Interval interval,
                     ClientSnapshot valuationAtStart, ClientSnapshot valuationAtEnd)
     {
-        var records = new SecurityPerformanceSnapshotBuilder<LazySecurityPerformanceRecord>(client, converter, interval)
-                        .create(LazySecurityPerformanceRecord.class, valuationAtStart, valuationAtEnd);
+        var projection = WeightedPositionProjection.forValuation(client, interval.getEnd());
+        var records = new SecurityPerformanceSnapshotBuilder<LazySecurityPerformanceRecord>(client, converter, interval,
+                        projection).create(LazySecurityPerformanceRecord.class, valuationAtStart, valuationAtEnd);
 
         return new LazySecurityPerformanceSnapshot(records);
     }

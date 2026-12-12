@@ -9,8 +9,21 @@ import name.abuchen.portfolio.money.MutableMoney;
 
 /* package */class DeltaCalculation extends Calculation
 {
+    private final boolean jointOpeningValuation;
+    private final boolean jointClosingValuation;
     private MutableMoney delta;
     private MutableMoney cost;
+
+    public DeltaCalculation()
+    {
+        this(false, false);
+    }
+
+    DeltaCalculation(boolean jointOpeningValuation, boolean jointClosingValuation)
+    {
+        this.jointOpeningValuation = jointOpeningValuation;
+        this.jointClosingValuation = jointClosingValuation;
+    }
 
     @Override
     public void setTermCurrency(String termCurrency)
@@ -23,15 +36,19 @@ import name.abuchen.portfolio.money.MutableMoney;
     @Override
     public void visit(CurrencyConverter converter, CalculationLineItem.ValuationAtStart t)
     {
-        Money amount = t.getValue().with(converter.at(t.getDateTime()));
-        delta.subtract(amount);
-        cost.add(amount);
+        if (!jointOpeningValuation)
+        {
+            Money amount = t.getValue().with(converter.at(t.getDateTime()));
+            delta.subtract(amount);
+            cost.add(amount);
+        }
     }
 
     @Override
     public void visit(CurrencyConverter converter, CalculationLineItem.ValuationAtEnd t)
     {
-        delta.add(t.getValue().with(converter.at(t.getDateTime())));
+        if (!jointClosingValuation)
+            delta.add(t.getValue().with(converter.at(t.getDateTime())));
     }
 
     @Override
@@ -83,6 +100,17 @@ import name.abuchen.portfolio.money.MutableMoney;
             default:
                 throw new UnsupportedOperationException("unsupported type " + type); //$NON-NLS-1$
         }
+    }
+
+    void addOpeningValuation(Money opening)
+    {
+        delta.subtract(opening);
+        cost.add(opening);
+    }
+
+    void addClosingValuation(Money closing)
+    {
+        delta.add(closing);
     }
 
     public Money getDelta()

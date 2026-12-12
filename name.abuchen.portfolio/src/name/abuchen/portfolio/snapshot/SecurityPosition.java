@@ -21,16 +21,24 @@ public class SecurityPosition
     private final CurrencyConverter converter;
     private final SecurityPrice price;
     private final long shares;
+    private final long precedingShares;
     private final List<PortfolioTransaction> transactions;
 
     private SecurityPosition(InvestmentVehicle investment, CurrencyConverter converter, SecurityPrice price,
                     long shares, List<PortfolioTransaction> transactions)
+    {
+        this(investment, converter, price, shares, transactions, 0);
+    }
+
+    private SecurityPosition(InvestmentVehicle investment, CurrencyConverter converter, SecurityPrice price,
+                    long shares, List<PortfolioTransaction> transactions, long precedingShares)
     {
         this.investment = investment;
         this.converter = converter;
         this.price = price;
         this.shares = shares;
         this.transactions = transactions;
+        this.precedingShares = precedingShares;
     }
 
     public SecurityPosition(AccountSnapshot snapshot)
@@ -44,6 +52,7 @@ public class SecurityPosition
                         snapshot.getUnconvertedFunds().getAmount() * Values.Quote.factorToMoney());
         this.shares = Values.Share.factor();
         this.transactions = new ArrayList<>();
+        this.precedingShares = 0;
     }
 
     public SecurityPosition(Security security, CurrencyConverter converter, SecurityPrice price,
@@ -72,6 +81,7 @@ public class SecurityPosition
             }
         }).sum();
         this.transactions = new ArrayList<>(transactions);
+        this.precedingShares = 0;
     }
 
     public Security getSecurity()
@@ -94,14 +104,27 @@ public class SecurityPosition
         return shares;
     }
 
+    /** Uses the shared quote so rounding assigns any residual cent to one portfolio. */
+    public SecurityPosition withJointValuation(SecurityPrice jointPrice, long previousShares)
+    {
+        return new SecurityPosition(investment, converter, jointPrice, shares, transactions, previousShares);
+    }
+
     public Money calculateValue()
     {
-        long marketValue = BigDecimal.valueOf(shares) //
+        long amount = valueOf(shares + precedingShares);
+        if (precedingShares != 0)
+            amount -= valueOf(precedingShares);
+        return Money.of(investment.getCurrencyCode(), amount);
+    }
+
+    private long valueOf(long quantity)
+    {
+        return BigDecimal.valueOf(quantity) //
                         .movePointLeft(Values.Share.precision())
                         .multiply(BigDecimal.valueOf(price.getValue()), Values.MC)
                         .movePointLeft(Values.Quote.precisionDeltaToMoney()) //
                         .setScale(0, RoundingMode.HALF_UP).longValue();
-        return Money.of(investment.getCurrencyCode(), marketValue);
     }
 
     public static SecurityPosition split(SecurityPosition position, int weight)

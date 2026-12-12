@@ -13,11 +13,18 @@ public class ReportingPeriodColumnOptions implements Column.Options<ReportingPer
 {
     private String columnLabel;
     private List<ReportingPeriod> defaultOptions;
+    private final String description;
 
     public ReportingPeriodColumnOptions(String columnLabel, List<ReportingPeriod> defaultOptions)
     {
+        this(columnLabel, defaultOptions, null);
+    }
+
+    public ReportingPeriodColumnOptions(String columnLabel, List<ReportingPeriod> defaultOptions, String description)
+    {
         this.columnLabel = columnLabel;
         this.defaultOptions = defaultOptions;
+        this.description = description;
     }
 
     @Override
@@ -60,7 +67,7 @@ public class ReportingPeriodColumnOptions implements Column.Options<ReportingPer
     @Override
     public String getDescription(ReportingPeriod option)
     {
-        return null;
+        return description;
     }
 
     @Override

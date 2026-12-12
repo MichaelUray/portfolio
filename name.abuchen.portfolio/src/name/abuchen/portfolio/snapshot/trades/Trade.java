@@ -60,6 +60,7 @@ public class Trade implements Adaptable
     private final long shares;
     private final boolean shortAssigned;
     private final boolean longAssigned;
+    private final Boolean cashOnlyLong;
 
     /**
      * Real closing transaction, or null for open trades. Set by the collector
@@ -88,24 +89,43 @@ public class Trade implements Adaptable
 
     /* package */ Trade(Security security, Portfolio portfolio, long shares, Direction direction)
     {
-        this(security, portfolio, shares, direction == Direction.SHORT, direction == Direction.LONG);
+        this(security, portfolio, shares, direction == Direction.SHORT, direction == Direction.LONG, null);
     }
 
-    private Trade(Security security, Portfolio portfolio, long shares, boolean shortAssigned, boolean longAssigned)
+    private Trade(Security security, Portfolio portfolio, long shares, boolean shortAssigned, boolean longAssigned,
+                    Boolean cashOnlyLong)
     {
         this.security = security;
         this.shares = shares;
         this.portfolio = portfolio;
         this.shortAssigned = shortAssigned;
         this.longAssigned = longAssigned;
+        this.cashOnlyLong = cashOnlyLong;
+    }
+
+    static Trade forRoundedCash(TransactionPair<PortfolioTransaction> pair, boolean shortSide)
+    {
+        var transaction = pair.getTransaction();
+        var trade = new Trade(transaction.getSecurity(), (Portfolio) pair.getOwner(), 0, false, false, !shortSide);
+        trade.getTransactions().add(pair);
+        trade.setEnd(transaction.getDateTime());
+        trade.setRealClosingTransaction(transaction);
+        return trade;
     }
 
     public boolean isLong()
     {
-        return longAssigned || (!shortAssigned && transactions.getFirst().getTransaction().getType().isPurchase());
+        return cashOnlyLong != null ? cashOnlyLong
+                        : longAssigned || (!shortAssigned && transactions.getFirst().getTransaction().getType().isPurchase());
     }
 
     /* package */ void calculate(Client client, CurrencyConverter converter, SnapshotCache snapshotCache)
+    {
+        calculate(client, converter, snapshotCache, null, realClosingTransaction);
+    }
+
+    /* package */ void calculate(Client client, CurrencyConverter converter, SnapshotCache snapshotCache,
+                    List<TransactionPair<?>> projectedTransactions, PortfolioTransaction snapshotClosingTransaction)
     {
         boolean isLong = this.isLong();
 
@@ -189,12 +209,17 @@ public class Trade implements Adaptable
                                         && t.getTransaction().getType().isPurchase() == isLong).findFirst().orElseThrow();
         this.setStart(opening.getTransaction().getDateTime());
 
-        calculateIRR(converter);
+        if (cashOnlyLong != null)
+            this.irr = Double.NaN;
+        else
+            calculateIRR(converter);
 
         this.entryValueMovingAverage = new LazyValue<>(
-                        () -> getMovingAverageCost(client, converter, snapshotCache, TaxesAndFees.INCLUDED));
+                        () -> getMovingAverageCost(client, converter, snapshotCache, TaxesAndFees.INCLUDED,
+                                        projectedTransactions, snapshotClosingTransaction));
         this.entryValueMovingAverageWithoutTaxesAndFees = new LazyValue<>(
-                        () -> getMovingAverageCost(client, converter, snapshotCache, TaxesAndFees.NOT_INCLUDED));
+                        () -> getMovingAverageCost(client, converter, snapshotCache, TaxesAndFees.NOT_INCLUDED,
+                                        projectedTransactions, snapshotClosingTransaction));
     }
 
     private void calculateIRR(CurrencyConverter converter)
@@ -467,6 +492,9 @@ public class Trade implements Adaptable
 
     public double getReturn()
     {
+        if (cashOnlyLong != null)
+            return Double.NaN;
+
         if (isLong())
             return (exitValue.getAmount() / (double) entryValue.getAmount()) - 1;
         else
@@ -479,6 +507,9 @@ public class Trade implements Adaptable
      */
     public double getReturnMovingAverage()
     {
+        if (cashOnlyLong != null)
+            return Double.NaN;
+
         var entry = entryValueMovingAverage.get();
         if (entry == null)
             return Double.NaN;
@@ -529,7 +560,8 @@ public class Trade implements Adaptable
     }
 
     private Money getMovingAverageCost(Client client, CurrencyConverter converter, SnapshotCache snapshotCache,
-                    TaxesAndFees taxesAndFees)
+                    TaxesAndFees taxesAndFees, List<TransactionPair<?>> projectedTransactions,
+                    PortfolioTransaction snapshotClosingTransaction)
     {
         // a position that was never acquired has no acquisition cost: for a
         // short trade the answer is "undefined", not a number the caller has
@@ -538,21 +570,27 @@ public class Trade implements Adaptable
         if (!isLong())
             return null;
 
-        var interval = Interval.of(LocalDate.MIN, realClosingTransaction != null
-                        ? realClosingTransaction.getDateTime().toLocalDate()
+        if (cashOnlyLong != null)
+            return taxesAndFees.isIncluded() ? entryValue : entryValueWithoutTaxesAndFees;
+
+        var interval = Interval.of(LocalDate.MIN, snapshotClosingTransaction != null
+                        ? snapshotClosingTransaction.getDateTime().toLocalDate()
                         : LocalDate.now());
 
         // open trades share one unfiltered snapshot across all securities
 
-        var snapshot = snapshotCache.lookup(client, realClosingTransaction, converter, interval, () -> {
+        var snapshot = snapshotCache.lookup(client, snapshotClosingTransaction, converter, interval, () -> {
 
             // if a closing transaction is present, we need to calculate the
             // moving average costs based on all transactions before the closing
             // transaction
 
-            Client filteredClient = realClosingTransaction != null
-                            ? new ClientTransactionFilter(security, realClosingTransaction).filter(client)
-                            : client;
+            if (snapshotClosingTransaction == null)
+                return LazySecurityPerformanceSnapshot.createForSecuritiesView(client, converter, interval);
+
+            var filter = new ClientTransactionFilter(security, snapshotClosingTransaction);
+            var filteredClient = projectedTransactions == null ? filter.filter(client)
+                            : filter.filter(client, projectedTransactions);
 
             // the closing transaction may be dated after today
             return LazySecurityPerformanceSnapshot.createUncapped(filteredClient, converter, interval);

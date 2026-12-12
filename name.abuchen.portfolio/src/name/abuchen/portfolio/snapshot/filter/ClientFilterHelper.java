@@ -17,14 +17,14 @@ import name.abuchen.portfolio.money.Values;
     {
     }
 
-    /* package */ static void recreateTransfer(PortfolioTransferEntry transferEntry, ReadOnlyPortfolio sourcePortfolio,
+    /* package */ static void recreateTransfer(ReadOnlyClient view, PortfolioTransferEntry transferEntry, ReadOnlyPortfolio sourcePortfolio,
                     ReadOnlyPortfolio targetPortfolio)
     {
-        recreateTransfer(transferEntry, sourcePortfolio, targetPortfolio, Classification.ONE_HUNDRED_PERCENT_BD);
+        recreateTransfer(view, transferEntry, sourcePortfolio, targetPortfolio, Classification.ONE_HUNDRED_PERCENT_BD);
     }
 
-    /* package */ static void recreateTransfer(PortfolioTransferEntry transferEntry, ReadOnlyPortfolio sourcePortfolio,
-                    ReadOnlyPortfolio targetPortfolio, BigDecimal weight)
+    /* package */ static PortfolioTransferEntry recreateTransfer(ReadOnlyClient view, PortfolioTransferEntry transferEntry,
+                    ReadOnlyPortfolio sourcePortfolio, ReadOnlyPortfolio targetPortfolio, BigDecimal weight)
     {
         PortfolioTransaction t = transferEntry.getSourceTransaction();
 
@@ -38,6 +38,11 @@ import name.abuchen.portfolio.money.Values;
 
         sourcePortfolio.internalAddTransaction(copy.getSourceTransaction());
         targetPortfolio.internalAddTransaction(copy.getTargetTransaction());
+        view.internalRecordTransferOrigin(t, copy.getSourceTransaction(), weight);
+        view.internalRecordTransferOrigin(transferEntry.getTargetTransaction(), copy.getTargetTransaction(), weight);
+        view.internalCopySplitPriceSource(t, copy.getSourceTransaction());
+        view.internalCopySplitPriceSource(transferEntry.getTargetTransaction(), copy.getTargetTransaction());
+        return copy;
     }
 
     /**
@@ -48,22 +53,39 @@ import name.abuchen.portfolio.money.Values;
      * delivery (DELIVERY_OUTBOUND on the source, DELIVERY_INBOUND on the
      * target) because the surplus is a security movement, not cash.
      */
-    /* package */ static void recreateTransfer(PortfolioTransferEntry transferEntry, ReadOnlyPortfolio sourcePortfolio,
+    /* package */ static void recreateTransfer(ReadOnlyClient view, PortfolioTransferEntry transferEntry, ReadOnlyPortfolio sourcePortfolio,
                     ReadOnlyPortfolio targetPortfolio, int sourceWeight, int targetWeight)
     {
         int common = Math.min(sourceWeight, targetWeight);
 
-        recreateTransfer(transferEntry, sourcePortfolio, targetPortfolio, weightToBigDecimal(common));
-
-        var t = transferEntry.getSourceTransaction();
+        var copy = recreateTransfer(view, transferEntry, sourcePortfolio, targetPortfolio, weightToBigDecimal(common));
+        var source = transferEntry.getSourceTransaction();
+        var target = transferEntry.getTargetTransaction();
 
         if (sourceWeight > common)
-            sourcePortfolio.internalAddTransaction(
-                            excessDelivery(t, PortfolioTransaction.Type.DELIVERY_OUTBOUND, sourceWeight - common));
+            addExcessDelivery(view, sourcePortfolio, source, source, copy.getSourceTransaction(),
+                            PortfolioTransaction.Type.DELIVERY_OUTBOUND, sourceWeight - common);
 
         if (targetWeight > common)
-            targetPortfolio.internalAddTransaction(
-                            excessDelivery(t, PortfolioTransaction.Type.DELIVERY_INBOUND, targetWeight - common));
+            addExcessDelivery(view, targetPortfolio, source, target, copy.getTargetTransaction(),
+                            PortfolioTransaction.Type.DELIVERY_INBOUND, targetWeight - common);
+    }
+
+    private static void addExcessDelivery(ReadOnlyClient view, ReadOnlyPortfolio portfolio,
+                    PortfolioTransaction amountSource, PortfolioTransaction original, PortfolioTransaction common,
+                    PortfolioTransaction.Type type, int weight)
+    {
+        var delivery = excessDelivery(amountSource, type, weight);
+        markOrigin(view, original, delivery, weightToBigDecimal(weight));
+        view.internalRecordSplitPriceSource(original, common, delivery);
+        portfolio.internalAddTransaction(delivery);
+    }
+
+    static void markOrigin(ReadOnlyClient view, PortfolioTransaction original, PortfolioTransaction copy,
+                    BigDecimal weight)
+    {
+        view.internalWeightShares(original, copy, weight);
+        view.internalCopySplitPriceSource(original, copy);
     }
 
     private static PortfolioTransaction excessDelivery(PortfolioTransaction t, PortfolioTransaction.Type type,

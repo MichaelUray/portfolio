@@ -140,7 +140,27 @@ public final class ShortCandidates
         }
     }
 
+    public record History(LocalDate firstShort, LocalDate firstAmbiguousNegative, Optional<LegacySplitBalance> warning)
+    {
+        public boolean isCandidateAt(LocalDate date)
+        {
+            return firstShort != null && !date.isBefore(firstShort)
+                            && (firstAmbiguousNegative == null || date.isBefore(firstAmbiguousNegative));
+        }
+
+        public boolean hasCandidate()
+        {
+            return firstShort != null && isCandidateAt(firstShort);
+        }
+    }
+
     public static Classification classify(Security security, List<TransactionPair<?>> transactions)
+    {
+        var history = history(security, transactions);
+        return new Classification(history.isCandidateAt(LocalDate.MAX), history.warning());
+    }
+
+    public static History history(Security security, List<TransactionPair<?>> transactions)
     {
         var splits = Split.of(security);
         var byDepot = new HashMap<Portfolio, NavigableMap<LocalDate, Balance>>();
@@ -161,8 +181,8 @@ public final class ShortCandidates
             days.merge(date, movement, Balance::add);
         }
 
-        boolean shortBalance = false;
-        boolean ambiguousNegativeBalance = false;
+        LocalDate firstShort = null;
+        LocalDate firstAmbiguousNegative = null;
         LegacySplitBalance warning = null;
         for (var depot : byDepot.entrySet())
         {
@@ -170,10 +190,13 @@ public final class ShortCandidates
             for (var dailyChange : depot.getValue().entrySet())
             {
                 balance = balance.add(dailyChange.getValue());
-                shortBalance |= balance.isShort();
+                var date = dailyChange.getKey();
+                if (balance.isShort() && (firstShort == null || date.isBefore(firstShort)))
+                    firstShort = date;
                 if (balance.rounding().isUncertain(balance.booked(), balance.hasDisposal()))
                 {
-                    ambiguousNegativeBalance |= balance.isShort();
+                    if (balance.isShort() && (firstAmbiguousNegative == null || date.isBefore(firstAmbiguousNegative)))
+                        firstAmbiguousNegative = date;
                     var possible = new LegacySplitBalance(depot.getKey(), dailyChange.getKey(),
                                     balance.rounding().splitDate(), balance.booked());
                     if (warning == null || LegacySplitBalance.BY_DATE.compare(possible, warning) < 0)
@@ -183,6 +206,6 @@ public final class ShortCandidates
         }
 
         // A potentially negative rounding remainder must retain the official path throughout the history.
-        return new Classification(shortBalance && !ambiguousNegativeBalance, Optional.ofNullable(warning));
+        return new History(firstShort, firstAmbiguousNegative, Optional.ofNullable(warning));
     }
 }

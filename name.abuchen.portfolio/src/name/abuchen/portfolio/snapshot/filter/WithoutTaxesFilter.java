@@ -7,6 +7,7 @@ import name.abuchen.portfolio.model.Account;
 import name.abuchen.portfolio.model.AccountTransaction;
 import name.abuchen.portfolio.model.AccountTransferEntry;
 import name.abuchen.portfolio.model.BuySellEntry;
+import name.abuchen.portfolio.model.Classification;
 import name.abuchen.portfolio.model.Client;
 import name.abuchen.portfolio.model.Portfolio;
 import name.abuchen.portfolio.model.PortfolioTransaction;
@@ -41,7 +42,7 @@ public class WithoutTaxesFilter implements ClientFilter
         });
 
         for (Portfolio portfolio : client.getPortfolios())
-            adaptPortfolioTransactions(portfolio, portfolio2pseudo, account2pseudo);
+            adaptPortfolioTransactions(pseudoClient, portfolio, portfolio2pseudo, account2pseudo);
 
         for (Account account : client.getAccounts())
             adaptAccountTransactions(account, account2pseudo);
@@ -49,7 +50,7 @@ public class WithoutTaxesFilter implements ClientFilter
         return pseudoClient;
     }
 
-    private void adaptPortfolioTransactions(Portfolio portfolio, Map<Portfolio, ReadOnlyPortfolio> portfolio2pseudo,
+    private void adaptPortfolioTransactions(ReadOnlyClient view, Portfolio portfolio, Map<Portfolio, ReadOnlyPortfolio> portfolio2pseudo,
                     Map<Account, ReadOnlyAccount> account2pseudo)
     {
         ReadOnlyPortfolio pseudoPortfolio = portfolio2pseudo.get(portfolio);
@@ -59,15 +60,15 @@ public class WithoutTaxesFilter implements ClientFilter
             {
                 case BUY:
                 case SELL:
-                    stripTaxes((BuySellEntry) t.getCrossEntry(), pseudoPortfolio,
+                    stripTaxes(view, (BuySellEntry) t.getCrossEntry(), pseudoPortfolio,
                                     account2pseudo.get(t.getCrossEntry().getCrossOwner(t)));
                     break;
                 case DELIVERY_INBOUND:
                 case DELIVERY_OUTBOUND:
-                    stripTaxes(t, pseudoPortfolio);
+                    stripTaxes(view, t, pseudoPortfolio);
                     break;
                 case TRANSFER_IN:
-                    ClientFilterHelper.recreateTransfer((PortfolioTransferEntry) t.getCrossEntry(),
+                    ClientFilterHelper.recreateTransfer(view, (PortfolioTransferEntry) t.getCrossEntry(),
                                     portfolio2pseudo.get(t.getCrossEntry().getCrossOwner(t)), pseudoPortfolio);
                     break;
                 case TRANSFER_OUT:
@@ -78,7 +79,7 @@ public class WithoutTaxesFilter implements ClientFilter
         }
     }
 
-    private void stripTaxes(BuySellEntry buySell, ReadOnlyPortfolio readOnlyPortfolio, ReadOnlyAccount readOnlyAccount)
+    private void stripTaxes(ReadOnlyClient view, BuySellEntry buySell, ReadOnlyPortfolio readOnlyPortfolio, ReadOnlyAccount readOnlyAccount)
     {
         PortfolioTransaction t = buySell.getPortfolioTransaction();
 
@@ -103,6 +104,7 @@ public class WithoutTaxesFilter implements ClientFilter
         // without taxes
         t.getUnits().filter(u -> u.getType() != Unit.Type.TAX).forEach(u -> copy.getPortfolioTransaction().addUnit(u));
 
+        ClientFilterHelper.markOrigin(view, t, copy.getPortfolioTransaction(), Classification.ONE_HUNDRED_PERCENT_BD);
         readOnlyPortfolio.internalAddTransaction(copy.getPortfolioTransaction());
         readOnlyAccount.internalAddTransaction(copy.getAccountTransaction());
 
@@ -114,7 +116,7 @@ public class WithoutTaxesFilter implements ClientFilter
         readOnlyAccount.internalAddTransaction(at);
     }
 
-    private void stripTaxes(PortfolioTransaction deliveryT, ReadOnlyPortfolio readOnlyPortfolio)
+    private void stripTaxes(ReadOnlyClient view, PortfolioTransaction deliveryT, ReadOnlyPortfolio readOnlyPortfolio)
     {
         boolean isInbound = deliveryT.getType() == PortfolioTransaction.Type.DELIVERY_INBOUND;
 
@@ -136,6 +138,7 @@ public class WithoutTaxesFilter implements ClientFilter
         // copy units, except for taxes
         deliveryT.getUnits().filter(u -> u.getType() != Unit.Type.TAX).forEach(u -> copy.addUnit(u));
 
+        ClientFilterHelper.markOrigin(view, deliveryT, copy, Classification.ONE_HUNDRED_PERCENT_BD);
         readOnlyPortfolio.internalAddTransaction(copy);
     }
 

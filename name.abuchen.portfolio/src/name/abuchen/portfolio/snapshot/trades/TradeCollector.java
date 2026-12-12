@@ -32,6 +32,7 @@ import name.abuchen.portfolio.money.Money;
 import name.abuchen.portfolio.money.Values;
 import name.abuchen.portfolio.snapshot.ShortCandidates;
 import name.abuchen.portfolio.snapshot.filter.ReadOnlyClient;
+import name.abuchen.portfolio.snapshot.filter.WeightedPositionProjection;
 import name.abuchen.portfolio.snapshot.security.SnapshotCache;
 
 public class TradeCollector
@@ -139,6 +140,11 @@ public class TradeCollector
         boolean shortCandidate = ShortCandidates.classify(security,
                         original == client ? transactions : security.getTransactions(original)).candidate();
 
+        var projection = shortCandidate ? new WeightedPositionProjection(client, security::equals) : null;
+        boolean projected = projection != null && projection.hasAdjustments();
+        if (projected)
+            transactions = projectedTransactions(security, projection);
+
         Collections.sort(transactions, BY_DATE_AND_TYPE);
 
         List<Trade> trades = new ArrayList<>();
@@ -155,6 +161,13 @@ public class TradeCollector
             Portfolio portfolio = (Portfolio) txp.getOwner();
             PortfolioTransaction t = (PortfolioTransaction) txp.getTransaction();
             List<TransactionPair<PortfolioTransaction>> openList = openTransactions.computeIfAbsent(portfolio, p -> new ArrayList<>());
+
+            if (WeightedPositionProjection.isRoundedToZero(t))
+            {
+                if (t.getAmount() != 0 || t.getUnits().findAny().isPresent())
+                    trades.add(Trade.forRoundedCash(pair, WeightedPositionProjection.isShortCash(t)));
+                continue;
+            }
 
             Type type = t.getType();
             switch (type)
@@ -173,7 +186,8 @@ public class TradeCollector
                     break;
 
                 case TRANSFER_IN:
-                    moveOpenTransaction(openTransactions, pair, trades, shortCandidate);
+                    if (!projected || t.getShares() != 0)
+                        moveOpenTransaction(openTransactions, pair, trades, shortCandidate);
                     break;
 
                 case TRANSFER_OUT:
@@ -226,9 +240,31 @@ public class TradeCollector
             }
         }
 
-        trades.forEach(t -> t.calculate(client, converter, snapshotCache));
+        if (projected)
+        {
+            for (var trade : trades)
+            {
+                var closing = trade.getRealClosingTransaction().orElse(null);
+                trade.setRealClosingTransaction(projection.viewLeg(closing));
+                trade.calculate(client, converter, snapshotCache, transactions, closing);
+            }
+        }
+        else
+        {
+            trades.forEach(t -> t.calculate(client, converter, snapshotCache));
+        }
 
         return trades;
+    }
+
+    private List<TransactionPair<?>> projectedTransactions(Security security, WeightedPositionProjection projection)
+    {
+        List<TransactionPair<?>> pairs = new ArrayList<>();
+        for (var portfolio : client.getPortfolios())
+            for (var transaction : projection.transactions(portfolio))
+                if (security.equals(transaction.getSecurity()))
+                    pairs.add(new TransactionPair<>(portfolio, transaction));
+        return pairs;
     }
 
     /**

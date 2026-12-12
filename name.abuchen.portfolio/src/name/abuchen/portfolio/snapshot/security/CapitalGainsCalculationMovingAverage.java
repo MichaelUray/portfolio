@@ -16,6 +16,7 @@ import name.abuchen.portfolio.money.Money;
 import name.abuchen.portfolio.money.MoneyCollectors;
 import name.abuchen.portfolio.money.Values;
 import name.abuchen.portfolio.snapshot.SecurityPosition;
+import name.abuchen.portfolio.snapshot.filter.WeightedPositionProjection;
 
 /* package */class CapitalGainsCalculationMovingAverage extends AbstractCapitalGainsCalculation
 {
@@ -67,6 +68,13 @@ import name.abuchen.portfolio.snapshot.SecurityPosition;
                         : t.getGrossValue(converter.with(securityCurrency)).getAmount();
         var termBasis = taxesAndFees.isIncluded() ? t.getMonetaryAmount(converter).getAmount()
                         : t.getGrossValue(converter).getAmount();
+
+        if (shortCandidate && WeightedPositionProjection.isRoundedToZero(t))
+        {
+            long flow = t.getType().isPurchase() ? -termBasis : termBasis;
+            realizedCapitalGains.addCapitalGains(Money.of(termCurrency, flow));
+            return;
+        }
 
         switch (t.getType())
         {

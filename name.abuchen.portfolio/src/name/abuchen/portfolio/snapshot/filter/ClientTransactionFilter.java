@@ -1,12 +1,14 @@
 package name.abuchen.portfolio.snapshot.filter;
 
 import java.util.Collections;
+import java.util.List;
 
 import name.abuchen.portfolio.model.Account;
 import name.abuchen.portfolio.model.Client;
 import name.abuchen.portfolio.model.Portfolio;
 import name.abuchen.portfolio.model.PortfolioTransaction;
 import name.abuchen.portfolio.model.Security;
+import name.abuchen.portfolio.model.TransactionPair;
 import name.abuchen.portfolio.snapshot.trades.TradeCollector;
 
 /**
@@ -34,6 +36,13 @@ public class ClientTransactionFilter implements ClientFilter
         var txs = security.getTransactions(client);
 
         Collections.sort(txs, new TradeCollector.ByDateAndType());
+
+        return filter(client, txs);
+    }
+
+    public Client filter(Client client, List<TransactionPair<?>> sortedTransactions)
+    {
+        var txs = sortedTransactions;
 
         // find the transactions in the list
         var index = -1;

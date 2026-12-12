@@ -20,6 +20,8 @@ import name.abuchen.portfolio.money.CurrencyConverter;
 import name.abuchen.portfolio.money.ExchangeRate;
 import name.abuchen.portfolio.money.Money;
 import name.abuchen.portfolio.money.Values;
+import name.abuchen.portfolio.snapshot.filter.ReadOnlyClient;
+import name.abuchen.portfolio.snapshot.filter.WeightedPositionProjection;
 
 /**
  * Calculates the valuation of a client for a given date.
@@ -64,14 +66,12 @@ import name.abuchen.portfolio.money.Values;
         /** the current number of shares after applying the transactions */
         private long shares;
 
-        /** the transactions that resulted in the given shares */
-        private List<PortfolioTransaction> transactions;
+        private PortfolioTransaction lastBooking;
 
         public SecurityPosition(Security security)
         {
             this.security = security;
             this.prices = new PriceCursor(security);
-            this.transactions = new ArrayList<>();
             this.shares = 0;
         }
     }
@@ -190,14 +190,25 @@ import name.abuchen.portfolio.money.Values;
 
     private final Map<Security, SecurityPosition> securities = new HashMap<>();
     private final List<PortfolioTransaction> portfolioTransactions;
+    private final Map<Security, SecurityPosition> projectedSecurities = new HashMap<>();
+    private final List<PortfolioTransaction> projectedTransactions;
+    private final WeightedPositionProjection projection;
+    private final ReadOnlyClient weightedClient;
     private int portfolioTransactionIndex = 0;
+    private int projectedTransactionIndex = 0;
 
     /* package */ ClientSnapshotIterator(Client client, CurrencyConverter converter)
     {
         this.converter = new SameDayRateConverter(converter);
 
+        this.projection = WeightedPositionProjection.forValuation(client);
+        this.weightedClient = client instanceof ReadOnlyClient view && projection.hasWeightedShares() ? view : null;
         this.portfolioTransactions = client.getPortfolios().stream().flatMap(p -> p.getTransactions().stream())
                         .sorted(Transaction.BY_DATE).toList();
+        this.projectedTransactions = weightedClient == null ? List.of()
+                        : client.getPortfolios().stream().flatMap(p -> projection.transactions(p).stream())
+                                        .filter(t -> projection.hasWeightedShares(t.getSecurity()))
+                                        .sorted(PortfolioSnapshot.BY_WEIGHTED_FALLBACK).toList();
 
         this.accounts = client.getAccounts().stream().map(AccountPosition::new).toList();
     }
@@ -205,7 +216,9 @@ import name.abuchen.portfolio.money.Values;
     /* package */ long nextValuation(LocalDate date)
     {
         applyAccountTransactions(date);
-        applyPortfolioTransactions(date);
+        portfolioTransactionIndex = advance(date, portfolioTransactions, portfolioTransactionIndex, securities, false);
+        projectedTransactionIndex = advance(date, projectedTransactions, projectedTransactionIndex, projectedSecurities,
+                        true);
 
         long valuation = 0;
 
@@ -225,8 +238,10 @@ import name.abuchen.portfolio.money.Values;
             }
         }
 
-        for (SecurityPosition position : securities.values())
+        for (SecurityPosition booked : securities.values())
         {
+            boolean weighted = weightedClient != null && weightedClient.isWeightedShortAt(booked.security, date);
+            var position = weighted ? projectedSecurities.get(booked.security) : booked;
             if (position.shares == 0)
                 continue;
 
@@ -235,7 +250,7 @@ import name.abuchen.portfolio.money.Values;
             if (price.getValue() == 0L)
             {
                 // try to fallback to the price of the last // transaction
-                PortfolioTransaction last = position.transactions.get(position.transactions.size() - 1);
+                var last = weighted ? projection.valuationPriceSource(position.lastBooking) : position.lastBooking;
                 price = new SecurityPrice(last.getDateTime().toLocalDate(),
                                 last.getGrossPricePerShare(converter.with(position.security.getCurrencyCode()))
                                                 .getAmount());
@@ -262,29 +277,25 @@ import name.abuchen.portfolio.money.Values;
         return valuation;
     }
 
-    private void applyPortfolioTransactions(LocalDate date)
+    private int advance(LocalDate date, List<PortfolioTransaction> transactions, int index,
+                    Map<Security, SecurityPosition> positions, boolean weighted)
     {
-        while (portfolioTransactionIndex < portfolioTransactions.size())
+        while (index < transactions.size())
         {
-            var tx = portfolioTransactions.get(portfolioTransactionIndex);
-
-            if (!tx.getDateTime().toLocalDate().isAfter(date))
-            {
-                var s = securities.computeIfAbsent(tx.getSecurity(), SecurityPosition::new);
-                s.transactions.add(tx);
-
-                if (tx.getType().isPurchase())
-                    s.shares += tx.getShares();
-                else
-                    s.shares -= tx.getShares();
-
-                portfolioTransactionIndex++;
-            }
-            else
-            {
+            var transaction = transactions.get(index);
+            if (transaction.getDateTime().toLocalDate().isAfter(date))
                 break;
-            }
+
+            var position = positions.computeIfAbsent(transaction.getSecurity(), SecurityPosition::new);
+            // Match the first projected booking by time and amount for the total as well.
+            if (!weighted || position.lastBooking == null
+                            || PortfolioSnapshot.BY_WEIGHTED_FALLBACK.compare(position.lastBooking, transaction) < 0)
+                position.lastBooking = transaction;
+
+            position.shares += transaction.getType().isPurchase() ? transaction.getShares() : -transaction.getShares();
+            index++;
         }
+        return index;
     }
 
     private void applyAccountTransactions(LocalDate date)

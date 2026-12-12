@@ -23,6 +23,7 @@ import name.abuchen.portfolio.money.Money;
 import name.abuchen.portfolio.money.MoneyCollectors;
 import name.abuchen.portfolio.money.Values;
 import name.abuchen.portfolio.snapshot.SecurityPosition;
+import name.abuchen.portfolio.snapshot.filter.WeightedPositionProjection;
 import name.abuchen.portfolio.snapshot.trail.TrailRecord;
 
 /* package */class CapitalGainsCalculation extends AbstractCapitalGainsCalculation
@@ -149,6 +150,15 @@ import name.abuchen.portfolio.snapshot.trail.TrailRecord;
         TrailRecord txTrail = TrailRecord.ofTransaction(t).asGrossValue(basis);
         if (!basis.getCurrencyCode().equals(termCurrency))
             txTrail = txTrail.convert(termBasis, impliedRate(basis, termBasis, t.getDateTime().toLocalDate()));
+
+        if (shortCandidate && WeightedPositionProjection.isRoundedToZero(t))
+        {
+            // The booking amount still contributes to realized gains when no shares remain.
+            var flow = t.getType().isPurchase() ? txTrail.negate() : txTrail;
+            realizedCapitalGains.addCapitalGains(flow.getValue());
+            realizedCapitalGains.addCapitalGainsTrail(flow);
+            return;
+        }
 
         TrailRecord forexTxTrail = TrailRecord.ofTransaction(t).asGrossValue(basis);
         if (!basis.getCurrencyCode().equals(securityCurrency))

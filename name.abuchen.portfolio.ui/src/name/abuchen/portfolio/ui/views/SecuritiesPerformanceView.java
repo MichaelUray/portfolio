@@ -264,7 +264,7 @@ public class SecuritiesPerformanceView extends AbstractFinanceView implements Re
                 var filter = filterItem.getFilter();
                 var period = dropDown.getSelectedPeriod().toInterval(LocalDate.now());
                 var converter = new CurrencyConverterImpl(factory, getClient().getBaseCurrency());
-                var snapshot = LazySecurityPerformanceSnapshot.create(filter.filter(getClient()), converter, period);
+                var snapshot = LazySecurityPerformanceSnapshot.createForSecuritiesView(filter.filter(getClient()), converter, period);
                 return new AggregateRow(snapshot.getRecords());
             });
         }
@@ -2002,7 +2002,7 @@ public class SecuritiesPerformanceView extends AbstractFinanceView implements Re
         Interval period = dropDown.getSelectedPeriod().toInterval(LocalDate.now());
         CurrencyConverter converter = new CurrencyConverterImpl(factory, getClient().getBaseCurrency());
 
-        model = new Model(LazySecurityPerformanceSnapshot.create(filteredClient, converter, period));
+        model = new Model(LazySecurityPerformanceSnapshot.createForSecuritiesView(filteredClient, converter, period));
 
         recordColumns.invalidateCache();
         records.setInput(model.getRows());

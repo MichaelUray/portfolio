@@ -12,16 +12,19 @@ import name.abuchen.portfolio.model.Account;
 import name.abuchen.portfolio.model.Client;
 import name.abuchen.portfolio.model.InvestmentVehicle;
 import name.abuchen.portfolio.model.Portfolio;
+import name.abuchen.portfolio.model.Security;
 import name.abuchen.portfolio.model.Taxonomy;
 import name.abuchen.portfolio.money.CurrencyConverter;
 import name.abuchen.portfolio.money.Money;
 import name.abuchen.portfolio.money.MutableMoney;
 import name.abuchen.portfolio.snapshot.filter.ReadOnlyAccount;
+import name.abuchen.portfolio.snapshot.filter.WeightedPositionProjection;
 
 public class ClientSnapshot
 {
     private final CurrencyConverter converter;
     private final LocalDate date;
+    private final WeightedPositionProjection projection;
 
     private List<AccountSnapshot> accounts = new ArrayList<>();
     private List<PortfolioSnapshot> portfolios = new ArrayList<>();
@@ -37,22 +40,31 @@ public class ClientSnapshot
 
     public static ClientSnapshot create(Client client, CurrencyConverter converter, LocalDate date, String snapshotName)
     {
-        ClientSnapshot snapshot = new ClientSnapshot(converter, date);
+        return createWithProjection(client, converter, date, snapshotName, WeightedPositionProjection.forValuation(client, date));
+    }
+
+    public static ClientSnapshot createWithProjection(Client client, CurrencyConverter converter, LocalDate date,
+                    String snapshotName, WeightedPositionProjection projection)
+    {
+        ClientSnapshot snapshot = new ClientSnapshot(converter, date, projection);
 
         for (Account account : client.getAccounts())
             snapshot.accounts.add(AccountSnapshot.create(account, converter, date));
 
         for (Portfolio portfolio : client.getPortfolios())
-            snapshot.portfolios.add(PortfolioSnapshot.create(portfolio, converter, date));
+            snapshot.portfolios.add(PortfolioSnapshot.create(portfolio, converter, date,
+                            snapshot.projection.transactions(portfolio), snapshot.projection::valuationPriceSource,
+                            snapshot.projection::hasWeightedShares));
 
         snapshot.snapshotName = snapshotName;
         return snapshot;
     }
 
-    private ClientSnapshot(CurrencyConverter converter, LocalDate date)
+    private ClientSnapshot(CurrencyConverter converter, LocalDate date, WeightedPositionProjection projection)
     {
         this.converter = converter;
         this.date = date;
+        this.projection = projection;
     }
 
     public String getCurrencyCode()
@@ -85,6 +97,11 @@ public class ClientSnapshot
         return portfolios;
     }
 
+    public boolean usesWeightedValuation(Security security)
+    {
+        return projection.hasWeightedShares(security);
+    }
+
     public PortfolioSnapshot getJointPortfolio()
     {
         if (this.jointPortfolio == null)
@@ -102,7 +119,8 @@ public class ClientSnapshot
             }
             else
             {
-                this.jointPortfolio = PortfolioSnapshot.merge(portfolios, converter);
+                this.jointPortfolio = PortfolioSnapshot.merge(portfolios, converter, projection::valuationPriceSource,
+                                projection::hasWeightedShares);
             }
         }
 

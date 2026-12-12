@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -20,6 +21,7 @@ import name.abuchen.portfolio.model.Client;
 import name.abuchen.portfolio.model.Portfolio;
 import name.abuchen.portfolio.model.PortfolioTransaction;
 import name.abuchen.portfolio.model.Security;
+import name.abuchen.portfolio.model.SecurityPrice;
 import name.abuchen.portfolio.model.TransactionPair;
 import name.abuchen.portfolio.money.CurrencyConverter;
 import name.abuchen.portfolio.snapshot.ClientSnapshot;
@@ -28,6 +30,7 @@ import name.abuchen.portfolio.snapshot.SecurityPosition;
 import name.abuchen.portfolio.snapshot.ShortCandidates;
 import name.abuchen.portfolio.snapshot.filter.ReadOnlyClient;
 import name.abuchen.portfolio.snapshot.filter.ReadOnlyPortfolio;
+import name.abuchen.portfolio.snapshot.filter.WeightedPositionProjection;
 import name.abuchen.portfolio.util.Interval;
 import name.abuchen.portfolio.util.LazyValue;
 
@@ -37,13 +40,23 @@ import name.abuchen.portfolio.util.LazyValue;
     private final CurrencyConverter converter;
     private final Interval interval;
     private final Set<Security> shortCandidates;
+    private final WeightedPositionProjection projection;
 
     public SecurityPerformanceSnapshotBuilder(Client client, CurrencyConverter converter, Interval interval)
+    {
+        this(client, converter, interval, null);
+    }
+
+    SecurityPerformanceSnapshotBuilder(Client client, CurrencyConverter converter, Interval interval,
+                    WeightedPositionProjection projection)
     {
         this.client = client;
         this.converter = converter;
         this.interval = interval;
+        this.projection = projection;
         this.shortCandidates = classifyShortCandidates();
+        if (projection != null)
+            client.getSecurities().stream().filter(projection::hasWeightedShares).forEach(shortCandidates::add);
     }
 
     private Set<Security> classifyShortCandidates()
@@ -78,7 +91,7 @@ import name.abuchen.portfolio.util.LazyValue;
                             .filter(pair -> pair.getTransaction().getDateTime().toLocalDate().isBefore(firstSale.toLocalDate()))
                             .toList();
             return ShortCandidates.classify(security, prior).candidate();
-        }).map(Map.Entry::getKey).collect(Collectors.toUnmodifiableSet());
+        }).map(Map.Entry::getKey).collect(Collectors.toCollection(HashSet::new));
     }
 
     private static boolean sameUnweightedBookings(List<TransactionPair<?>> selected, List<TransactionPair<?>> originals)
@@ -161,8 +174,8 @@ import name.abuchen.portfolio.util.LazyValue;
 
         for (Portfolio portfolio : client.getPortfolios())
         {
-            extractSecurityRelatedPortfolioTransactions(type, portfolio, transactions);
-            addPseudoValuationTansactions(portfolio, transactions);
+            extractSecurityRelatedPortfolioTransactions(type, portfolio, portfolio.getTransactions(), transactions);
+            addPseudoValuationTransactions(portfolio, transactions);
         }
 
         transactions.values()
@@ -179,25 +192,12 @@ import name.abuchen.portfolio.util.LazyValue;
             extractSecurityRelatedAccountTransactions(account, transactions);
 
         for (Portfolio portfolio : client.getPortfolios())
-            extractSecurityRelatedPortfolioTransactions(type, portfolio, transactions);
+            extractSecurityRelatedPortfolioTransactions(type, portfolio,
+                            projection == null ? portfolio.getTransactions() : projection.transactions(portfolio),
+                            transactions);
 
-        for (PortfolioSnapshot snapshot : valuationAtStart.getPortfolios())
-        {
-            for (SecurityPosition position : snapshot.getPositions())
-            {
-                transactions.get(position.getSecurity()).addLineItem(CalculationLineItem
-                                .atStart(snapshot.getPortfolio(), position, interval.getStart().atStartOfDay()));
-            }
-        }
-
-        for (PortfolioSnapshot snapshot : valuationAtEnd.getPortfolios())
-        {
-            for (SecurityPosition position : snapshot.getPositions())
-            {
-                transactions.get(position.getSecurity()).addLineItem(CalculationLineItem.atEnd(snapshot.getPortfolio(),
-                                position, interval.getEnd().atStartOfDay()));
-            }
-        }
+        addValuations(valuationAtStart, transactions, true);
+        addValuations(valuationAtEnd, transactions, false);
 
         transactions.values()
                         .forEach(item -> Collections.sort(item.getLineItems(), new CalculationLineItemComparator()));
@@ -252,9 +252,9 @@ import name.abuchen.portfolio.util.LazyValue;
     }
 
     private void extractSecurityRelatedPortfolioTransactions(Class<T> type, Portfolio portfolio,
-                    Map<Security, T> records)
+                    List<PortfolioTransaction> bookings, Map<Security, T> records)
     {
-        portfolio.getTransactions().stream() //
+        bookings.stream() //
                         .filter(t -> interval.contains(t.getDateTime())) //
                         .forEach(t -> records.computeIfAbsent(t.getSecurity(), s -> {
 
@@ -279,7 +279,37 @@ import name.abuchen.portfolio.util.LazyValue;
                         }).addLineItem(CalculationLineItem.of(portfolio, t)));
     }
 
-    private void addPseudoValuationTansactions(Portfolio portfolio, Map<Security, T> records)
+    private void addValuations(ClientSnapshot valuation, Map<Security, T> records, boolean opening)
+    {
+        var portfolios = valuation.getPortfolios();
+        Map<Security, SecurityPrice> jointPrices = portfolios.size() > 1
+                        && client.getSecurities().stream().anyMatch(valuation::usesWeightedValuation)
+                                        ? valuation.getJointPortfolio().getValuationPrices() : Map.of();
+        var sharesValued = new HashMap<Security, Long>();
+        for (var snapshot : portfolios)
+        {
+            var date = snapshot.getTime().atStartOfDay();
+            for (var position : snapshot.getPositions())
+            {
+                var security = position.getSecurity();
+                var record = records.get(security);
+                var jointPrice = jointPrices.get(security);
+                if (jointPrice != null && valuation.usesWeightedValuation(security))
+                {
+                    long shares = position.getShares();
+                    long total = sharesValued.merge(security, shares, Long::sum);
+                    position = position.withJointValuation(jointPrice, total - shares);
+                    if (record instanceof LazySecurityPerformanceRecord lazy)
+                        lazy.useJointValuation(opening);
+                }
+                var item = opening ? CalculationLineItem.atStart(snapshot.getPortfolio(), position, date)
+                                : CalculationLineItem.atEnd(snapshot.getPortfolio(), position, date);
+                record.addLineItem(item);
+            }
+        }
+    }
+
+    private void addPseudoValuationTransactions(Portfolio portfolio, Map<Security, T> records)
     {
         PortfolioSnapshot snapshot = PortfolioSnapshot.create(portfolio, converter, interval.getStart());
         for (SecurityPosition position : snapshot.getPositions())

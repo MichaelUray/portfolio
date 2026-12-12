@@ -198,7 +198,7 @@ public class PortfolioClientFilter implements ClientFilter
 
         for (Portfolio portfolio : portfolios)
         {
-            adaptPortfolioTransactions(portfolio, portfolio2pseudo, account2pseudo, usedSecurities,
+            adaptPortfolioTransactions(pseudoClient, portfolio, portfolio2pseudo, account2pseudo, usedSecurities,
                             securityWeightIndex);
 
             if (!accounts.contains(portfolio.getReferenceAccount()))
@@ -215,7 +215,7 @@ public class PortfolioClientFilter implements ClientFilter
         return pseudoClient;
     }
 
-    private void adaptPortfolioTransactions(Portfolio portfolio, Map<Portfolio, ReadOnlyPortfolio> portfolio2pseudo,
+    private void adaptPortfolioTransactions(ReadOnlyClient view, Portfolio portfolio, Map<Portfolio, ReadOnlyPortfolio> portfolio2pseudo,
                     Map<Account, ReadOnlyAccount> account2pseudo, Set<Security> usedSecurities,
                     Map<Account, Map<Security, Integer>> securityWeightIndex)
     {
@@ -242,37 +242,33 @@ public class PortfolioClientFilter implements ClientFilter
             {
                 case BUY:
                     if (accounts.contains(crossOwner))
-                        recreateBuySell((BuySellEntry) t.getCrossEntry(), pseudoPortfolio,
+                        recreateBuySell(view, (BuySellEntry) t.getCrossEntry(), pseudoPortfolio,
                                         account2pseudo.get(crossOwner), portfolio, (Account) crossOwner);
                     else
-                        pseudoPortfolio.internalAddTransaction(
-                                        convertTo(t, PortfolioTransaction.Type.DELIVERY_INBOUND, portfolioWeight));
+                        addDelivery(view, pseudoPortfolio, t, PortfolioTransaction.Type.DELIVERY_INBOUND, portfolioWeight);
                     break;
                 case TRANSFER_IN:
                     if (portfolios.contains(crossOwner))
-                        ClientFilterHelper.recreateTransfer((PortfolioTransferEntry) t.getCrossEntry(),
+                        ClientFilterHelper.recreateTransfer(view, (PortfolioTransferEntry) t.getCrossEntry(),
                                         portfolio2pseudo.get(crossOwner), pseudoPortfolio, getWeight(crossOwner),
                                         getWeight(portfolio));
                     else
-                        pseudoPortfolio.internalAddTransaction(
-                                        convertTo(t, PortfolioTransaction.Type.DELIVERY_INBOUND, portfolioWeight));
+                        addDelivery(view, pseudoPortfolio, t, PortfolioTransaction.Type.DELIVERY_INBOUND, portfolioWeight);
                     break;
                 case SELL:
                     if (accounts.contains(crossOwner))
-                        recreateBuySell((BuySellEntry) t.getCrossEntry(), pseudoPortfolio,
+                        recreateBuySell(view, (BuySellEntry) t.getCrossEntry(), pseudoPortfolio,
                                         account2pseudo.get(crossOwner), portfolio, (Account) crossOwner);
                     else
-                        pseudoPortfolio.internalAddTransaction(
-                                        convertTo(t, PortfolioTransaction.Type.DELIVERY_OUTBOUND, portfolioWeight));
+                        addDelivery(view, pseudoPortfolio, t, PortfolioTransaction.Type.DELIVERY_OUTBOUND, portfolioWeight);
                     break;
                 case TRANSFER_OUT:
                     // regular transfer handled by TRANSFER_IN
                     if (!portfolios.contains(crossOwner))
-                        pseudoPortfolio.internalAddTransaction(
-                                        convertTo(t, PortfolioTransaction.Type.DELIVERY_OUTBOUND, portfolioWeight));
+                        addDelivery(view, pseudoPortfolio, t, PortfolioTransaction.Type.DELIVERY_OUTBOUND, portfolioWeight);
                     break;
                 case DELIVERY_INBOUND, DELIVERY_OUTBOUND:
-                    pseudoPortfolio.internalAddTransaction(scaled(t, portfolioWeight));
+                    addDelivery(view, pseudoPortfolio, t, t.getType(), portfolioWeight);
                     break;
                 default:
                     throw new UnsupportedOperationException();
@@ -280,7 +276,15 @@ public class PortfolioClientFilter implements ClientFilter
         }
     }
 
-    private void recreateBuySell(BuySellEntry buySell, ReadOnlyPortfolio readOnlyPortfolio,
+    private void addDelivery(ReadOnlyClient view, ReadOnlyPortfolio portfolio, PortfolioTransaction original,
+                    PortfolioTransaction.Type type, BigDecimal weight)
+    {
+        var delivery = original.getType() == type ? scaled(original, weight) : convertTo(original, type, weight);
+        ClientFilterHelper.markOrigin(view, original, delivery, weight);
+        portfolio.internalAddTransaction(delivery);
+    }
+
+    private void recreateBuySell(ReadOnlyClient view, BuySellEntry buySell, ReadOnlyPortfolio readOnlyPortfolio,
                     ReadOnlyAccount readOnlyAccount, Portfolio portfolio, Account account)
     {
         PortfolioTransaction t = buySell.getPortfolioTransaction();
@@ -303,6 +307,7 @@ public class PortfolioClientFilter implements ClientFilter
             t.getUnits().forEach(
                             u -> copy.getPortfolioTransaction().addUnit(ClientFilterHelper.value(u, portfolioWeight)));
 
+            ClientFilterHelper.markOrigin(view, t, copy.getPortfolioTransaction(), portfolioWeight);
             readOnlyPortfolio.internalAddTransaction(copy.getPortfolioTransaction());
             readOnlyAccount.internalAddTransaction(copy.getAccountTransaction());
             return;
@@ -333,6 +338,7 @@ public class PortfolioClientFilter implements ClientFilter
 
         t.getUnits().forEach(u -> copy.getPortfolioTransaction().addUnit(ClientFilterHelper.value(u, commonWeight)));
 
+        ClientFilterHelper.markOrigin(view, t, copy.getPortfolioTransaction(), commonWeight);
         readOnlyPortfolio.internalAddTransaction(copy.getPortfolioTransaction());
         readOnlyAccount.internalAddTransaction(copy.getAccountTransaction());
 
@@ -358,6 +364,8 @@ public class PortfolioClientFilter implements ClientFilter
 
             t.getUnits().forEach(u -> tp.addUnit(ClientFilterHelper.value(u, portfolioWeight.subtract(commonWeight))));
 
+            ClientFilterHelper.markOrigin(view, t, tp, portfolioWeight.subtract(commonWeight));
+            view.internalRecordSplitPriceSource(t, copy.getPortfolioTransaction(), tp);
             readOnlyPortfolio.internalAddTransaction(tp);
         }
     }
